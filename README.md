@@ -164,12 +164,17 @@ devicetree rewires the node. They are in the `7.2-beryllium` branch and proposed
 
 Measured on a Rock 5B+, kernel built from this tree:
 
+Both columns measured back to back in one session on the same board, Mesa
+26.1.3, `--off-screen` on Wayland. Earlier numbers on this page compared against
+a run from a different session and a different Mesa, which overstated the gain.
+
 | | 850 MHz (CRU/NPLL) | 1000 MHz (SCMI) |
 |---|---|---|
 | clock under sustained load | 850 MHz | 1000 MHz |
-| glmark2 full suite | — | Score 2368 |
-| `[build] use-vbo=true` | 2355 FPS | 3785 FPS |
-| `[build] use-vbo=false` | 1938 FPS | 1927 FPS (CPU bound) |
+| glmark2 full suite | 2217 | 2404 |
+| vkmark full suite | 3897 | 4279 |
+| `[build] use-vbo=true` | 3521 FPS | 3786 FPS |
+| `[terrain]` | 123 FPS | 138 FPS |
 | temperature | — | 58 C, no throttling |
 | GPU voltage | — | 850 mV, the stock OPP value |
 
@@ -385,8 +390,10 @@ DisplayPort controller with audio and runtime PM, the reworked USBDP PHY and PCI
 management. Dropped from the downstream set: the `frl-enable-gpios` devicetree work and the
 rkvdec HEVC backend, both now in mainline.
 
-The GPU reaches 1000 MHz through the SCMI clock (glmark2 2368, `[build] use-vbo=true` 2355 to
-3785 FPS, 58 C, at the stock 850 mV). Three out-of-tree series were added: HDMI RX audio
+The GPU reaches 1000 MHz through the SCMI clock, at the stock 850 mV and 58 C. Measured back
+to back against the 850 MHz build with the same Mesa: glmark2 2217 to 2404, vkmark 3897 to
+4279, roughly 8 to 10 per cent for a 17.6 per cent clock bump, since these tests are largely
+memory bound. Three out-of-tree series were added: HDMI RX audio
 capture as an ALSA card, the RK3588 crypto engine with ten algorithms, and RGA3 multi-core so
 both RGA3 cores sit behind one video device. VP9 is unchanged at 224/305 on fluster, measured
 with the RGA3 `v4l2-mem2mem` core change applied.
