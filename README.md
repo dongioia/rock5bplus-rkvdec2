@@ -1,8 +1,8 @@
 # Rock 5B+ Mainline Kernel — Full Hardware Support
 
-Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hardware video decode, HDMI 2.0 4K@60Hz, HDMI audio, GPU overclock, and an RK3588-aware Chromium build.
+Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hardware video decode, HDMI 2.0 4K@60Hz, HDMI audio, a 1 GHz GPU, and an RK3588-aware Chromium build.
 
-> **Status (2026-07-12)**: Linux **7.1 final** running on Rock 5B+ (`7.1.0-beryllium+`). The current kernel is built on [Collabora's `rockchip-v7.1`](https://gitlab.collabora.com/hardware-enablement/rockchip-3588/linux/-/tree/rockchip-v7.1) (a pinned 7.1.0 branch carrying the full RK3588 enablement: refactored RKVDEC2 VDPU381/383, Hantro AV1, VOP2, dw-hdmi-qp + FRL, RGA2, IOMMU) plus a small downstream set: the Beryllium defconfig, a board `sync_state` DTS fix, two ASoC log-noise fixes, and the `dw-hdmi-qp` N-coefficient / `dw_dp` `sync_state` work-in-progress. Two things make this build different from earlier ones: **`CONFIG_VSI_IOMMU=y`** binds the AV1 VPU's IOMMU so AV1 decode allocates through it instead of CMA (no more CMA exhaustion under sustained decode — validated, `CmaFree` flat), and the **Rocket NPU** is enabled and probes (`/dev/accel/accel0`). Maximal hardware: HDMI CEC, USB-C DP PHY, UFS, SARADC, SPI-NOR controller, SAI audio, camera interface, ftrace + V4L2 tracepoints. The kernel deploys into its own isolated slot (`/usr/lib/modules/7.1.0-beryllium+`, dedicated `vmlinuz-linux-beryllium` + initramfs) so it never overwrites an existing kernel; a previous kernel stays as a GRUB fallback. **Stock ArchLinuxARM Chromium 150** now plays VP9 / H.264 / HEVC / AV1 in hardware with a clean picture — the VP9 Mali green artifact was fixed upstream in the Chromium 150 ANGLE roll, so no custom build is needed (see [Browser video](#browser-video--stock-chromium-150)). The older custom 147 build with the LibYUV bypass stays published as a [release](https://github.com/dongioia/rock5bplus-rkvdec2/releases) for pre-150 setups, and `mpv --hwdec=v4l2request-copy` against [`ffmpeg-v4l2-requests`](https://github.com/beryllium-org/sbc-pkgbuilds/tree/main/ffmpeg-v4l2-requests) remains a clean alternative. A companion VAAPI driver fork lives at [dongioia/libva-v4l2-request](https://github.com/dongioia/libva-v4l2-request) (branch `rk3588-vp9`), pixel-perfect on VP9 Profile 0 1080p via the `vaapi-copy` path. **GPU overclock currently disabled** — the 1188 MHz GPLL service triggers panthor MCU fatal / kernel panic on the post-2026-04-20 Mesa/firmware combo.
+> **Status (2026-07-27)**: Linux **7.2-rc5** running on Rock 5B+ (`7.2.0-rc5+`), built on [Collabora's `rockchip-devel`](https://gitlab.collabora.com/hardware-enablement/rockchip-3588/linux/-/tree/rockchip-devel) squashed onto `v7.2-rc5`. Their pinned `rockchip-v7.1` branch is frozen, so this tree follows `rockchip-devel`, which brings HDMI 2.0 SCDC scrambling, HDMI 2.1 FRL, the DisplayPort controller with audio and runtime PM, the reworked USBDP PHY and PCIe power management. **The GPU now runs at 1000 MHz instead of 850**, through four commits of Jonas Karlman's RFC series that move the Mali core clock to the SCMI clock (see [GPU at 1 GHz](#gpu-at-1-ghz-scmi-clock)): 1000 MHz sustained at the stock 850 mV, glmark2 2368, 58 C with no throttling. Also new: HDMI RX audio capture as an ALSA card, the RK3588 crypto engine (ten algorithms), and both RGA3 cores behind one video device. `CONFIG_VSI_IOMMU=y` keeps AV1 allocating through the IOMMU instead of exhausting CMA. VP9 decode is unchanged at 224/305 on the fluster suite, the same score as the 7.1 build. The kernel deploys into its own isolated slot so it never overwrites an existing kernel. **Stock ArchLinuxARM Chromium 150** plays VP9 / H.264 / HEVC / AV1 in hardware with a clean picture. The 7.1 stack stays documented below and remains valid; the 1 GHz GPU work is proposed for it in [linux-beryllium#10](https://github.com/beryllium-org/linux-beryllium/pull/10).
 
 ## What works
 
@@ -11,7 +11,7 @@ Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hard
 | H.264 / HEVC / VP9 / AV1 4K decode | ✅ | RKVDEC2 zero-copy (MMAP+EXPBUF). AV1 on Hantro VPU with the Verisilicon IOMMU bound (`CONFIG_VSI_IOMMU=y`) — no CMA exhaustion. **VP9 on VDPU381 is a downstream restore** (not in the Collabora base — see kernel composition). **VP9 Profile 2 (10-bit)** decodes in HW too, via a patch from [@sky-rk3588](https://github.com/sky-rk3588). In-browser HW decode works on stock Chromium 150 (VP9 green fixed upstream); `mpv --hwdec=v4l2request-copy` is the alternative |
 | HDMI 2.0 4K@60Hz | ✅ | SCDC scrambling v4 (Ciocaltea, Collabora) |
 | HDMI audio + analog (ES8316) | ✅ | PipeWire + UCM tweak |
-| GPU Panthor / Mali-G610 | ✅ | Vulkan 1.4 PanVK; 850 MHz default. [1188 MHz GPLL overclock](#gpu-overclock-1188-mhz-disabled) currently disabled (kernel panic on current stack) |
+| GPU Panthor / Mali-G610 | ✅ | Vulkan 1.4 PanVK; **1000 MHz** via the [SCMI clock](#gpu-at-1-ghz-scmi-clock). The old 1188 MHz GPLL mux hack is gone: it panicked the MCU and was never the right mechanism |
 | Dual HDMI, Ethernet 2.5GbE, WiFi 6 (RTL8852BE), Bluetooth, HDMI-RX | ✅ | All mainline |
 | NPU (3 cores) | ✅ kernel | Rocket driver enabled and probing (`/dev/accel/accel0`). Open-source Rocket+Teflon: basic CNN. Full ops need proprietary RKNN+BSP |
 | RGA2 | ✅ | mem2mem 2D blit/scale/CSC. RGA3 multi-core still pending upstream (Pengutronix) |
@@ -26,13 +26,13 @@ The current kernel is [Collabora's `rockchip-v7.1`](https://gitlab.collabora.com
 | VP9 VDPU381 backend (restore) | this repo | `media: rkvdec: add VP9 VDPU381 decoder support` (based on dvab-sarma) + altref/segmap 2K+ fix. Re-adds the VP9 entry to `vdpu381_coded_fmts[]` + the `rkvdec-vdpu381-vp9.c` backend the base lacks. Restores `/dev/video0` VP9 (`VP9F`) + `v4l2slvp9dec`. Validated: HW decode clean in mpv (`--hwdec=v4l2request-copy`) and GStreamer |
 | VP9 Profile 2 (10-bit) | [@sky-rk3588](https://github.com/sky-rk3588), tested here | Adds Profile 2 + `NV15` 10-bit output to the VDPU381 VP9 backend: `get_image_fmt()` picks NV12/NV15 from the frame `bit_depth`, stride taken from the buffer `bytesperline`, and `image_fmt` defaults to 8-bit for VP9 so Chromium's zero-copy import stays clean. 10-bit VP9 decodes in HW via `v4l2slvp9dec` / mpv; validated on Rock 5B+ (8-bit unchanged, no IOMMU faults). Being submitted to linux-media |
 | VP9 MV/ref stride (portrait) | [@sky-rk3588](https://github.com/sky-rk3588), tested here | Fixes portrait VP9 corruption (every YouTube Short): the MV/ref luma pitch is taken from the buffer `bytesperline` instead of the bitstream display width, plus a 64-byte `bytesperline` align. Byte-identical vs libvpx on Rock 5B+ (8-bit, landscape and H264 unchanged). Folded into Beryllium as [PR #8](https://github.com/beryllium-org/linux-beryllium/pull/8) |
-| `CONFIG_VSI_IOMMU=y` (config) | this repo | Binds the AV1 VPU's IOMMU (`fdca0000.iommu`) so the VPU (`fdc70000.video-codec`) allocates via IOVA scatter-gather, not CMA. Validated `CmaFree`-flat under sustained AV1 decode. (Collabora ships `vsi-iommu` as `=m`; the upstream enable lands in mainline 7.2-rc1.) |
+| `CONFIG_VSI_IOMMU=y` (config) | this repo | Binds the AV1 VPU's IOMMU (`fdca0000.iommu`) so the VPU (`fdc70000.video-codec`) allocates via IOVA scatter-gather, not CMA. Validated `CmaFree`-flat under sustained AV1 decode. (Collabora ships `vsi-iommu` as `=m`; mainline's own arm64 defconfig enables it as `=m` since 7.2-rc1.) |
 | Beryllium defconfig + max-HW fragment | this repo | `beryllium_rk3588_defconfig` + ftrace/V4L2 tracepoints, HDMI CEC, USB-C DP PHY, UFS, SARADC, SPI-NOR, SAI, camera interface, Rocket NPU, `MODULE_ALLOW_BTF_MISMATCH=y` |
 | Board `sync_state` DTS fix | this repo | Disable nodes that block `sync_state()` on Rock 5B+ |
 | `dw-hdmi-qp` N-coefficients / `dw_dp` `sync_state` (WIP) | this repo | HDMI audio N-table for 497.75 MHz pclk; `dw_dp` no-op `sync_state` callback |
 | ASoC log-noise fixes (2) | this repo | `hdmi-codec` / `soc-utils` stop logging benign `-ENOTCONN` on disconnect |
 
-Earlier kernels carried a separate chewitt VP9/AV1 patch stack and a `media: rkvdec: fix PM runtime teardown ordering in remove` cleanup on top of the old monolithic `rkvdec.c`. The `rockchip-v7.1` base refactored RKVDEC2 into per-variant files. Its `vdpu381_coded_fmts[]` lists **only H.264 + HEVC** — VP9 on VDPU381 was never upstreamed, so it is **not** in the base. The squash onto `rockchip-v7.1` therefore dropped VP9 hardware decode on RK3588 (`/dev/video0` stopped advertising `VP9F`). We restore it downstream — our own VP9 VDPU381 backend (`media: rkvdec: add VP9 VDPU381 decoder support`, based on dvab-sarma) plus the altref/segmap fix for 2K+ decode — re-applied on top of the base (table row below). The historical rc3-era patches (`patches/display/v4-ciocaltea/`, `patches/vpu/`) are kept as reference for rebuilding off mainline 7.0-rc3; the 7.0.y stack is preserved in the [`7.0.y`](https://github.com/beryllium-org/linux-beryllium/tree/7.0.y) branch.
+Earlier kernels carried a separate chewitt VP9/AV1 patch stack and a `media: rkvdec: fix PM runtime teardown ordering in remove` cleanup on top of the old monolithic `rkvdec.c`. The `rockchip-v7.1` base refactored RKVDEC2 into per-variant files. Its `vdpu381_coded_fmts[]` lists **only H.264 + HEVC** — VP9 on VDPU381 was never upstreamed, so it is **not** in the base. The squash onto `rockchip-v7.1` therefore dropped VP9 hardware decode on RK3588 (`/dev/video0` stopped advertising `VP9F`). I restore it downstream: my own VP9 VDPU381 backend (`media: rkvdec: add VP9 VDPU381 decoder support`, based on dvab-sarma) plus the altref/segmap fix for 2K+ decode — re-applied on top of the base (table row below). The historical rc3-era patches (`patches/display/v4-ciocaltea/`, `patches/vpu/`) are kept as reference for rebuilding off mainline 7.0-rc3; the 7.0.y stack is preserved in the [`7.0.y`](https://github.com/beryllium-org/linux-beryllium/tree/7.0.y) branch.
 
 ## Build the kernel
 
@@ -65,7 +65,7 @@ This copies `configs/beryllium-mainline.config` → `.config`, runs `olddefconfi
 
 If you don't want to cross-compile, there are two routes. Pick by appetite for risk.
 
-**Playing it safe: wait for Beryllium.** The `linux-beryllium-rockchip` package currently published in `beryllium-org/sbc-pkgbuilds` is the older 6.1 BSP kernel, not this stack. The 7.1 mainline package that carries the RK3588 rkvdec2 work is an open PR ([sbc-pkgbuilds#3](https://github.com/beryllium-org/sbc-pkgbuilds/pull/3)) waiting on a maintainer merge. Once it lands, this becomes the boring one-liner:
+**Playing it safe: wait for Beryllium.** The `linux-beryllium-rockchip` package currently published in `beryllium-org/sbc-pkgbuilds` is the older 6.1 BSP kernel, not this stack. The mainline package that carries the RK3588 rkvdec2 work is not merged there. The 7.1 attempt ([sbc-pkgbuilds#3](https://github.com/beryllium-org/sbc-pkgbuilds/pull/3)) is closed; the current one is the `linux-beryllium-mainline-7.2` branch of the fork below, which builds the 7.2 stack including the 1 GHz GPU. If it ever lands upstream, this becomes the boring one-liner:
 
 ```bash
 git clone https://github.com/beryllium-org/sbc-pkgbuilds.git
@@ -91,13 +91,13 @@ sudo reboot
 
 The branch name is legacy: it now sources the kernel's `7.1` branch, so VP9 Profile 2 (10-bit) is included.
 
-**Known broken until [linux-beryllium#8](https://github.com/beryllium-org/linux-beryllium/pull/8) merges: portrait VP9.** That PR is still open, so `7.1` currently carries Profile 2 *without* the MV/ref stride fix — which is the exact combination measured corrupting on portrait content (clean keyframe, then inter frames decay; 5.4 dB against libvpx on a Rock 5B+). Any VP9 whose width isn't a multiple of 64 is affected: 1080 and 2160 wide, i.e. vertical video and YouTube Shorts. Landscape is unaffected.
+**Fixed: portrait VP9.** [linux-beryllium#8](https://github.com/beryllium-org/linux-beryllium/pull/8) is merged, so `7.1` carries Profile 2 together with the MV/ref stride fix. Before that merge the two were out of step and portrait content decayed after the keyframe (5.4 dB against libvpx on a Rock 5B+), which hit any VP9 whose width is not a multiple of 64: vertical video and YouTube Shorts. Landscape was never affected.
 
 So this route gives you 10-bit VP9 *and* broken portrait VP9 until that PR lands. If portrait matters to you, either wait for the merge, or build with `eb20dfb` cherry-picked on top of `7.1` — then rebuild once it's merged.
 
 **Also broken, and not fixed anywhere yet: 12-bit VP9.** Profile 2 covers both 10-bit and 12-bit. The hardware only does 10-bit (NV15), but nothing rejects a 12-bit stream: the format helper returns "any" for a bit depth it doesn't recognise, so no constraint is applied, and the motion-vector and reference strides are then derived from the bitstream's own bit depth. That points the hardware past the end of the allocated plane. Decoding the fluster `vp92-2-20-12bit-yuv420` vector on a Rock 5B+ produced 652 IOMMU write faults and left the decoder core stalled.
 
-Unlike the portrait bug, this one predates Profile 2 — it arrived with the original VP9 import, so every Beryllium kernel carrying the VDPU381 VP9 backend is affected, not only `7.1`. A fix is [posted](https://github.com/dvab-sarma/android_kernel_rk_opi/issues/3#issuecomment-5035652643) but not merged anywhere. Until it lands, don't feed 12-bit VP9 to the hardware decoder. Profile 0 and Profile 2 at 10-bit — what web VP9 actually ships — are unaffected.
+Unlike the portrait bug, this one predates Profile 2 — it arrived with the original VP9 import, so every Beryllium kernel carrying the VDPU381 VP9 backend is affected, not only `7.1`. This tree now rejects it: `validate_dec_params()` turns away VP9 profiles 1 and 3 and any bit depth the VDPU381 cannot produce, so a 12-bit stream fails cleanly instead of walking off the plane. Verified on a Rock 5B+, zero IOMMU faults. The fix is not upstream yet, so other kernels carrying the VDPU381 VP9 backend are still exposed. Profile 0 and Profile 2 at 10-bit — what web VP9 actually ships — are unaffected.
 
 It installs as its own package (own modules directory and mkinitcpio preset), so the kernel you're running now stays in place and keeps its own GRUB entry — that's your way back. Slower than Path A, since it's a full kernel build on the A76 cores, but it needs no cross-compile setup.
 
@@ -143,55 +143,61 @@ ssh <board> 'uname -r; v4l2-ctl -d /dev/video0 --list-formats-out'   # must list
 
 `VP9F` on `/dev/video0` is the proof the VP9 VDPU381 restore took. If it's missing, you're on a kernel without the restore (or the base before it) and VP9 will fall back to software everywhere.
 
-## GPU overclock (1188 MHz, disabled)
+## GPU at 1 GHz (SCMI clock)
 
-> ⚠️ **Currently disabled.** After the 2026-04-20 pacman update (Mesa 26.0.5, vulkan-panfrost 26.0.5, xorg-server 21.1.22) the 1188 MHz GPLL service triggers panthor MCU `status=fatal` + page faults at AS0 within ~40 s of boot, on every kernel tested (6.19.1-bredos, 7.0.0-rc3+, 7.0 final). Mesa/firmware/UEFI downgrades did not recover. Disable with `sudo systemctl disable --now gpu-overclock.service && sudo reboot`. The instructions below are kept for future re-enable on a known-stable Mesa+firmware combo.
+The Mali-G610 sits at 850 MHz on a mainline devicetree and reaches 1000 MHz here. The
+difference is which clock drives it.
 
-The RK3588 GPU is capped at 850 MHz on EDK2 UEFI: BL31 hardcodes NPLL via SCMI even though the OPP table lists 900/1000 MHz. Bypass: switch the CRU mux at `0xfd7c0578` (CLKSEL_CON158) from NPLL (3) to GPLL (0 → 1188 MHz) and raise GPU voltage to 1050 mV in DTS.
+Mainline wires the GPU `core` clock to `&cru CLK_GPU`, whose parent is NPLL, and NPLL stops
+at 850 MHz. The SoC also exposes the same clock through SCMI, and there TF-A switches to the
+PVTPLL above 300 MHz, which does reach 1 GHz. Moving `core` onto the SCMI clock is not enough
+on its own: the old CRU clock still gates the Mali, so panthor has to claim it as a `bus`
+clock. Without that the gate stays closed and the first `gpu_read()` stalls the AXI bus with
+no timeout, which hangs the board at probe with no printk at all.
 
-DTS — set OPP and regulator max:
+Four commits of [Jonas Karlman's RFC series](https://github.com/Kwiboo/linux-rockchip/tree/next-20260619-rk35xx-scmi-gpu-clk)
+do this: the binding gains a fourth clock name, panthor learns the bus clock and enables it
+before the core clock, `panthor_devfreq_config_clks()` skips `clk_set_rate` while the device
+is runtime suspended (writing an SCMI rate with PD_GPU down raises an SError), and the
+devicetree rewires the node. They are in the `7.2-beryllium` branch and proposed for `7.1` in
+[linux-beryllium#10](https://github.com/beryllium-org/linux-beryllium/pull/10).
 
-```dts
-/* rk3588-opp.dtsi */
-opp-850000000 { opp-microvolt = <1050000 1050000 1050000>; };
-/* rk3588-rock-5b-5bp-5t.dtsi */
-vdd_gpu_s0: dcdc-reg1 { regulator-max-microvolt = <1050000>; };
-```
+Measured on a Rock 5B+, kernel built from this tree:
 
-Userspace mux switch (`/dev/mem`) + systemd unit:
+| | 850 MHz (CRU/NPLL) | 1000 MHz (SCMI) |
+|---|---|---|
+| clock under sustained load | 850 MHz | 1000 MHz |
+| glmark2 full suite | — | Score 2368 |
+| `[build] use-vbo=true` | 2355 FPS | 3785 FPS |
+| `[build] use-vbo=false` | 1938 FPS | 1927 FPS (CPU bound) |
+| temperature | — | 58 C, no throttling |
+| GPU voltage | — | 850 mV, the stock OPP value |
+
+**Use `simple_ondemand`, not `performance`.** Panthor's devfreq is event driven with an empty
+`polling_interval`, so `performance` never re-evaluates the target and the clock sits at
+whatever resume left it, which is the 200 MHz SCMI minimum. Measuring with `performance` is
+how you convince yourself the SCMI wiring made things three times slower.
 
 ```bash
-sudo tee /usr/local/bin/gpu-gpll-overclock.py >/dev/null <<'PY'
-#!/usr/bin/env python3
-import mmap, struct, os, time
-fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
-m = mmap.mmap(fd, 4096, offset=0xfd7c0000)
-try: open('/sys/class/devfreq/fb000000.gpu/governor','w').write('performance')
-except: pass
-def go():
-    m.seek(0x578)
-    if (struct.unpack('<I', m.read(4))[0] >> 5) & 7 != 0:
-        m.seek(0x578); m.write(struct.pack('<I', (7<<21) | (0<<5)))
-go()
-while True: time.sleep(5); go()
-PY
-sudo chmod +x /usr/local/bin/gpu-gpll-overclock.py
-
-sudo tee /etc/systemd/system/gpu-overclock.service >/dev/null <<'EOF'
-[Unit]
-Description=GPU GPLL 1188 MHz
-After=multi-user.target graphical.target
-[Service]
-Type=simple
-ExecStart=/usr/bin/python3 /usr/local/bin/gpu-gpll-overclock.py
-Restart=on-failure
-[Install]
-WantedBy=multi-user.target
-EOF
-sudo systemctl enable --now gpu-overclock.service
+# persistent, and it has to be tmpfiles: a udev rule loses to systemd-tmpfiles, which runs later
+printf 'w- /sys/class/devfreq/fb000000.gpu/governor - - - - simple_ondemand\n' \
+  | sudo tee /etc/tmpfiles.d/panthor-devfreq.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/panthor-devfreq.conf
 ```
 
-The monitor loop is required because devfreq/SCMI may reset the mux during transitions. The 1188 MHz GPLL setting was stable at 1050 mV pre-2026-04-20 (1000 mV crashed within frames). Modifying BL31/EDK2 directly would mean rebuilding [edk2-rk3588](https://github.com/edk2-porting/edk2-rk3588) UEFI — the userspace mux bypass achieves the same result without reflashing.
+**The devicetree half must never ship alone.** A DTB carrying the four-clock GPU node on a
+kernel whose panthor does not claim the bus clock hangs at probe, and the binding cannot catch
+it because the `rockchip,rk3588-mali` branch still allows three clocks. Deploy the DTB and the
+kernel together, per version.
+
+**Above 1 GHz is not a kernel problem.** `echo 1200000000 > max_freq` is clamped back to
+1000000000 by devfreq, and `scmi_clk_gpu/clk_max_rate` reads 1000000063. Higher OPPs do not
+help because `clk_round_rate()` clamps them. Going past 1 GHz means changing TF-A/BL31.
+
+The previous approach on this page, a 1188 MHz GPLL mux bypass written straight into
+CLKSEL_CON158 at 1050 mV, is gone. It panicked the panthor MCU (`status=fatal` plus page
+faults at AS0 within about 40 seconds) after the 2026-04-20 Mesa update and was never the
+right mechanism: the SoC already exposes a supported 1 GHz path, it just was not wired up.
 
 ## Browser video — stock Chromium 150
 
@@ -371,6 +377,33 @@ Open-source [Mesa Teflon](https://docs.mesa3d.org/drivers/teflon.html) covers ba
 
 ## Changelog
 
+### 2026-07-27 — Rebased on 7.2, GPU at 1 GHz, HDMI RX audio, crypto engine, RGA3
+
+Collabora froze `rockchip-v7.1` and moved to `v7.2-rc5`, so the tree follows them: `v7.2-rc5`
+plus a squash of `rockchip-devel`, which brings HDMI 2.0 SCDC scrambling, HDMI 2.1 FRL, the
+DisplayPort controller with audio and runtime PM, the reworked USBDP PHY and PCIe power
+management. Dropped from the downstream set: the `frl-enable-gpios` devicetree work and the
+rkvdec HEVC backend, both now in mainline.
+
+The GPU reaches 1000 MHz through the SCMI clock (glmark2 2368, `[build] use-vbo=true` 2355 to
+3785 FPS, 58 C, at the stock 850 mV). Three out-of-tree series were added: HDMI RX audio
+capture as an ALSA card, the RK3588 crypto engine with ten algorithms, and RGA3 multi-core so
+both RGA3 cores sit behind one video device. VP9 is unchanged at 224/305 on fluster, measured
+with the RGA3 `v4l2-mem2mem` core change applied.
+
+An independent review of the stack turned up four real defects, all fixed here: the VP9 segment
+map had no bound so a frame above 8K made the hardware write past a fixed 512 KiB allocation;
+`rkvdec_remove()` left `/dev/videoN` open while the IOMMU domain was freed; `hdmi_codec_startup()`
+never undid `audio_startup()` on its error paths; and the RGA3 series forgot to export
+`v4l2_m2m_set_max_parallel_jobs`, so the module did not link. The same review showed that the
+`dw_dp` no-op `sync_state` patch carried here could not do what it claimed, which dmesg on the
+board confirmed, so it was reverted.
+
+Two earlier conclusions turned out to be wrong and are retracted. The Radxa BL31 does honour
+SCMI `set_rate` for the GPU: July's "per-board firmware" reading came from testing without the
+panthor patches. And `rockchip-rk3588-gpu-opp-voltage-fix.dtso` is not needed for 1 GHz, since
+1000 MHz runs at the stock 850 mV with no overlay loaded.
+
 ### 2026-07-14 — VP9 portrait stride fix (every YouTube Short) folded into Beryllium
 
 Portrait VP9 decoded to full-frame corruption on the VDPU381 backend: clean keyframe, then every inter frame decayed to garbage. [@sky-rk3588](https://github.com/sky-rk3588) root-caused it. `get_mv_base_addr()` and `config_ref_registers()` took the luma pitch from the bitstream display width, while the buffers use the coded/aligned stride (`bytesperline`). The two match for 16-multiple widths (all landscape), so it only bit portrait content at 1080/2160 wide, i.e. every YouTube Short. The fix uses `bytesperline` for the MV/ref pitch and aligns `bytesperline` to 64 in `rkvdec_fill_decoded_pixfmt()`. Tested here on the Rock 5B+ (same VDPU381 base backend) by hot-swapping the built module and comparing hardware output to libvpx frame-by-frame: portrait VP9 8-bit byte-identical (was full corruption), 10-bit/profile-2 clean at 64.4 dB, landscape unchanged, and an H264 portrait clip byte-identical as a 64-align smoke test. Folded into Beryllium as [linux-beryllium#8](https://github.com/beryllium-org/linux-beryllium/pull/8) on top of the profile-2 patch. Discussion: [minimyth2#73](https://github.com/warpme/minimyth2/issues/73).
@@ -381,7 +414,7 @@ Portrait VP9 decoded to full-frame corruption on the VDPU381 backend: clean keyf
 
 ### 2026-07-12 — VP9 Profile 2 (10-bit) hardware decode on VDPU381
 
-The RKVDEC2 VDPU381 VP9 backend gained Profile 2 (10-bit) support from a patch by [@sky-rk3588](https://github.com/sky-rk3588), which we reviewed and validated on Rock 5B+. It raises the VP9 profile control to Profile 2, adds an `NV15` 10-bit decoded format selected from the frame `bit_depth` (mirroring the HEVC Main10 path), takes the output stride from the buffer `bytesperline`, and defaults `image_fmt` to 8-bit for VP9 so an 8-bit stream never triggers a mid-stream capture-format reset (which otherwise breaks Chromium's zero-copy import). Result on Rock 5B+: 10-bit VP9 decodes in hardware via `v4l2slvp9dec` and `mpv --hwdec=v4l2request` (byte-clean vs libvpx, no IOMMU faults), with 8-bit unchanged and 8-bit Chromium still clean. In-browser 10-bit is still limited by Chromium not knowing the `NV15` fourcc (an upstream gap); GStreamer and mpv handle it today. The patch is headed for linux-media.
+The RKVDEC2 VDPU381 VP9 backend gained Profile 2 (10-bit) support from a patch by [@sky-rk3588](https://github.com/sky-rk3588), which I reviewed and validated on Rock 5B+. It raises the VP9 profile control to Profile 2, adds an `NV15` 10-bit decoded format selected from the frame `bit_depth` (mirroring the HEVC Main10 path), takes the output stride from the buffer `bytesperline`, and defaults `image_fmt` to 8-bit for VP9 so an 8-bit stream never triggers a mid-stream capture-format reset (which otherwise breaks Chromium's zero-copy import). Result on Rock 5B+: 10-bit VP9 decodes in hardware via `v4l2slvp9dec` and `mpv --hwdec=v4l2request` (byte-clean vs libvpx, no IOMMU faults), with 8-bit unchanged and 8-bit Chromium still clean. In-browser 10-bit is still limited by Chromium not knowing the `NV15` fourcc (an upstream gap); GStreamer and mpv handle it today. The patch is headed for linux-media.
 
 ### 2026-07-12 — VP9 Mali green artifact root-caused to Chromium 150 (ANGLE); browser guide rewritten
 
@@ -393,7 +426,7 @@ Clean rebuild on Collabora's pinned `rockchip-v7.1` (7.1.0 final) for maximal RK
 
 ### 2026-05-20 — PHASE 2j-D Mali Valhall EGL dmabuf diagnosis
 
-mpv `--hwdec=vaapi` zero-copy + libva-v4l2-request via Mali Valhall EGL dmabuf import paints solid blue across the entire mpv window despite `/dev/video0` being open and the kernel decode completing — Mesa panthor does not refresh the imported texture between frames for our linear NV12 V4L2 CAPTURE exports. Verified across multiple grim snapshots (3/3 RGB(0,13,128) variance 0). Chromium `use_vaapi=true` rebuild parked indefinitely — same display path, same broken visual. CPU readback paths (`vaapi-copy`, `v4l2request-copy`) stay pixel-correct. Driver commits `c9fec0d`, `4b94a2d`, `ed4bc90` pushed to `dongioia/libva-v4l2-request rk3588-vp9`.
+mpv `--hwdec=vaapi` zero-copy + libva-v4l2-request via Mali Valhall EGL dmabuf import paints solid blue across the entire mpv window despite `/dev/video0` being open and the kernel decode completing — Mesa panthor does not refresh the imported texture between frames for my linear NV12 V4L2 CAPTURE exports. Verified across multiple grim snapshots (3/3 RGB(0,13,128) variance 0). Chromium `use_vaapi=true` rebuild parked indefinitely — same display path, same broken visual. CPU readback paths (`vaapi-copy`, `v4l2request-copy`) stay pixel-correct. Driver commits `c9fec0d`, `4b94a2d`, `ed4bc90` pushed to `dongioia/libva-v4l2-request rk3588-vp9`.
 
 ### 2026-05-19 — libva-v4l2-request VP9 pixel-perfect
 
@@ -425,7 +458,7 @@ Eight-layer bisect (kernel rkvdec → V4L2VideoDecoder → EGL DMABUF binding ×
 
 ### 2026-04-27 — Chromium 147.0.7727.116-1 clean rebuild
 
-Ungoogled-chromium 147 from upstream PKGBUILD plus our RK3588 mods (NV12 forced renderable in `gpu_mojo_media_client_linux.cc`). Pacman package + binary published as [v147.0.7727.116-1](https://github.com/dongioia/rock5bplus-rkvdec2/releases/tag/v147.0.7727.116-1). Issue [ungoogled-chromium-archlinux#330](https://github.com/ungoogled-software/ungoogled-chromium-archlinux/issues/330) opened. Firefox/LibreWolf/WebKitGTK paths to HW decode all ruled out (rockchip-vaapi+MPP, mpp-dkms, V4L2 stateless missing).
+Ungoogled-chromium 147 from upstream PKGBUILD plus my RK3588 mods (NV12 forced renderable in `gpu_mojo_media_client_linux.cc`). Pacman package + binary published as [v147.0.7727.116-1](https://github.com/dongioia/rock5bplus-rkvdec2/releases/tag/v147.0.7727.116-1). Issue [ungoogled-chromium-archlinux#330](https://github.com/ungoogled-software/ungoogled-chromium-archlinux/issues/330) opened. Firefox/LibreWolf/WebKitGTK paths to HW decode all ruled out (rockchip-vaapi+MPP, mpp-dkms, V4L2 stateless missing).
 
 ### 2026-04-25 — Linux 7.0 final stable (panthor 1.8)
 
@@ -469,8 +502,10 @@ The BredOS project transitioned to Beryllium OS during 2026; the upstream tracke
 | 4 | Issue | sbc-pkgbuilds (BredOS) | VOP2 `POST_BUF_EMPTY` IRQ fix | [#19](https://github.com/BredOS/sbc-pkgbuilds/issues/19) |
 | 5 | Comment | sbc-pkgbuilds (BredOS) | `dtbs_install` missing `ARCH=arm64` on x86 host | [#8](https://github.com/BredOS/sbc-pkgbuilds/issues/8) |
 | 6 | PR | linux-beryllium (Beryllium) | 7.1-rc2 VP9 stack + PM runtime fix | [#4](https://github.com/beryllium-org/linux-beryllium/pull/4) |
-| 7 | PR | sbc-pkgbuilds (Beryllium) | `linux-beryllium-rockchip` 7.1.0rc2-2 bump | [#3](https://github.com/beryllium-org/sbc-pkgbuilds/pull/3) |
+| 7 | PR | sbc-pkgbuilds (Beryllium) | `linux-beryllium-rockchip` 7.1.0rc2-2 bump (closed; superseded by the 7.2 package branch) | [#3](https://github.com/beryllium-org/sbc-pkgbuilds/pull/3) |
 | 8 | Patch | LKML (linux-media) | `media: rkvdec: fix PM runtime teardown ordering in remove` (Jonas Karlman, Pavone Tested-by) | [lore.kernel.org thread](https://lore.kernel.org/all/?q=20260518145414.64514-1-pavone.lawyer@gmail.com) |
+| 9 | PR | linux-beryllium (Beryllium) | `arm64: rk3588: raise the GPU ceiling to 1 GHz through the SCMI clock` (Jonas Karlman's RFC series, rebased and measured here) | [#10](https://github.com/beryllium-org/linux-beryllium/pull/10) |
+| 10 | Package | sbc-pkgbuilds fork | `linux-beryllium-mainline` 7.2.0rc5 with the full RK3588 stack | [branch](https://github.com/dongioia/sbc-pkgbuilds/tree/linux-beryllium-mainline-7.2) |
 | 9 | Patch | LKML (sound) | `ALSA: pcm_drm_eld: rate-limit ELD parsing errors` (accepted by Takashi Iwai) | [lore.kernel.org thread](https://lore.kernel.org/all/?q=ALSA%3A+pcm_drm_eld%3A+rate-limit) |
 | 10 | PR | muffin (upstream) | Multi-GPU primary selection via udev tag | [linuxmint/muffin#811](https://github.com/linuxmint/muffin/pull/811) |
 | 11 | Issue | muffin (upstream) | Multi-GPU RK3588 (Mali-C510 + Mali-G610) bug analysis | [linuxmint/muffin#812](https://github.com/linuxmint/muffin/issues/812) |
