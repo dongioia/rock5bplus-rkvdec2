@@ -18,9 +18,12 @@ logs/search/
 
 # AI/agent tooling (local only — MAI committare su GitHub: contiene config
 # personale, hook script con path locali, memoria session, credenziali API).
+# Eccezione: CLAUDE.md è tracciato e contiene SOLO contesto pubblico di progetto
+# (serve alle sessioni cloud, che clonano il repo da zero). La roba personale va
+# in CLAUDE.local.md, che resta ignorato.
 .claude/
 .mcp.json
-CLAUDE.md
+CLAUDE.local.md
 scripts/ralph/
 scripts/perplexity_search.py
 scripts/github_monitor.py
