@@ -579,6 +579,7 @@ The BredOS project transitioned to Beryllium OS during 2026; the upstream tracke
 | 13 | Issue | muffin (upstream) | Multi-GPU RK3588 (Mali-C510 + Mali-G610) bug analysis | [linuxmint/muffin#812](https://github.com/linuxmint/muffin/issues/812) |
 | 14 | PR | linux-beryllium (Beryllium) | `drm/rockchip: fix 4K at 120 Hz on HDMI` for 7.4 (merged 25 December 2026) | [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
 | 15 | PR | linux-beryllium (Beryllium) | Thirteen media, IOMMU, MMC and build fixes for 7.4, eleven of them already in mainline (merged 25 December 2026) | [#15](https://github.com/beryllium-org/linux-beryllium/pull/15) |
+| 16 | PR | linux-beryllium (Beryllium) | `media: rkvdec: add 10-bit VP9 on VDPU381` for 7.4, five patches, two of them by Igor Paunovic (open) | [#16](https://github.com/beryllium-org/linux-beryllium/pull/16) |
 
 ## Credits
 
