@@ -1,26 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
-Date: Fri, 25 Dec 2026 18:10:27 +0000
-Subject: [PATCH 66/66] media: verisilicon: Do not leave the resets asserted on
+From: Arun Iyengar <aiyengar1990@gmail.com>
+Date: Sun, 6 Dec 2026 05:57:40 +0000
+Subject: [PATCH 66/66] media: verisilicon: Don't hold the VPU in reset after
  remove
 
-On RK3588 the AV1 decoder lists the resets of its bus interface unit. If
-they stay asserted after remove(), powering the domain off reads the QoS
-registers behind that unit, and the kernel dies:
+On the RK3588 the AV1 decoder resets include its bus interface resets,
+which also reset its IOMMU. On unbind, hantro_remove() asserts them while
+the IOMMU is runtime active; when it autosuspends, vsi_iommu_suspend()
+writes its registers in reset and the SError panics the system. Hit when
+reloading the module.
 
-  Internal error: synchronous external abort: 0000000096000010 [#1]  SMP
-  pc : regmap_mmio_read32le+0xc/0x24
-  ...
-  rockchip_pd_power+0xb8/0x2f0
-  _genpd_power_off+0x9c/0x1a0
-  genpd_runtime_suspend+0x10c/0x300
-
-Do not touch the resets there, nor in the probe error path. The device
-ends up as after any runtime suspend, with the clocks off and the resets
-deasserted. Asserting them for 1 us and releasing them again before the
-suspend is not an option: it hung a ROCK 5B+.
+A runtime suspended VPU has its resets deasserted and its clocks off.
+Leave it so on remove and on probe failure instead of asserting the
+resets.
 
 Fixes: ea71631b7129 ("media: hantro: add support for reset lines")
+Cc: stable@vger.kernel.org
+Signed-off-by: Arun Iyengar <aiyengar1990@gmail.com>
+Link: https://lore.kernel.org/all/20261206-hantro-robust-v4-5-b99d33a5ec6d@gmail.com/
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
 ---
  drivers/media/platform/verisilicon/hantro_drv.c | 8 +-------
  1 file changed, 1 insertion(+), 7 deletions(-)

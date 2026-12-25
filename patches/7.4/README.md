@@ -15,7 +15,7 @@
 | 0043, 0044 | RKVDEC fixes from the media tree |
 | 0045 to 0049, 0059, 0060 | Hantro and AV1 fixes from the media tree |
 | 0063 to 0065 | HDMI: 4K at 120 Hz |
-| 0066 | No crash when the AV1 decoder is unbound |
+| 0066 | No crash when the AV1 decoder is unbound. Arun Iyengar's patch, [still on the mailing list](https://lore.kernel.org/all/20261206-hantro-robust-v4-5-b99d33a5ec6d@gmail.com/) |
 
 Two limits I know of: unbinding a Hantro device while a program still has it open crashes the kernel, a problem 7.4 already has, and at patch 0041 the RGA module does not link, so skip it in a bisect.
 

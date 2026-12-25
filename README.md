@@ -9,7 +9,7 @@ Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hard
 | Feature | Status | Notes |
 |---|---|---|
 | H.264 / HEVC / VP9 / AV1 4K decode | ✅ | RKVDEC2 zero-copy (MMAP+EXPBUF). AV1 on Hantro VPU with the Verisilicon IOMMU bound (`CONFIG_VSI_IOMMU=y`) — no CMA exhaustion. VP9 on the RK3588 decoder is my patch. Beryllium's `7.4` branch has it, plain mainline and Collabora's branch do not. **VP9 Profile 2 (10-bit)** needs the patches in this repository, the first of them from [@sky-rk3588](https://github.com/sky-rk3588). In-browser HW decode works on stock Chromium 150 (VP9 green fixed upstream); `mpv --hwdec=v4l2request-copy` is the alternative |
-| HDMI 4K@60 and 4K@120 | ✅ | 4K60 uses HDMI 2.0 scrambling, 4K120 uses HDMI 2.1 FRL (4 lanes at 10 Gbps). Both are Collabora's work (Cristian Ciocaltea). 4K120 needs [three fixes of mine](#4k-at-120-hz) that are only in this tree so far |
+| HDMI 4K@60 and 4K@120 | ✅ | 4K60 uses HDMI 2.0 scrambling, 4K120 uses HDMI 2.1 FRL (4 lanes at 10 Gbps). Both are Collabora's work (Cristian Ciocaltea). 4K120 needs [three fixes of mine](#4k-at-120-hz), proposed to Beryllium in [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
 | HDMI audio + analog (ES8316) | ✅ | PipeWire + UCM tweak |
 | GPU Panthor / Mali-G610 | ✅ | Vulkan 1.4 PanVK; **1000 MHz** via the [SCMI clock](#gpu-at-1-ghz-scmi-clock). The old 1188 MHz GPLL mux hack is gone: it panicked the MCU and was never the right mechanism |
 | Dual HDMI, Ethernet 2.5GbE, WiFi 6 (RTL8852BE), Bluetooth, HDMI-RX | ✅ | All mainline |
@@ -27,7 +27,7 @@ The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-be
 | VP9 | [@sky-rk3588](https://github.com/sky-rk3588), mine | Correct strides for portrait video, Profile 2 (10-bit), rejection of the 12-bit streams and frame sizes that made the hardware write out of bounds |
 | Video decoder removal | Jonas Karlman, mine | No use after free when the driver is unbound while a file is open |
 | RGA3 | Sven Püschel, mine | Two cores behind one device, plus fixes on the error and unbind paths |
-| AV1 and Hantro | Arun Iyengar, Benjamin Gaignard, Sascha Hauer, Sergei Khomenkov, mine | Checks on malformed AV1 streams, clean failure paths, no crash when an idle block is unbound. Taken from the media tree, plus one fix of mine |
+| AV1 and Hantro | Arun Iyengar, Benjamin Gaignard, Sascha Hauer, Sergei Khomenkov | Checks on malformed AV1 streams, clean failure paths, no crash when an idle block is unbound. Merged upstream after 7.4, except one patch of Arun's that is still on the mailing list |
 | HDMI | mine | [4K at 120 Hz](#4k-at-120-hz) |
 | CPU clocks | mine | The `cpu-ring` module |
 | Small fixes | Lucas Tanure, Lukas Splavec, Alex Kazinsky, mine | IOMMU, decoder SRAM mapping, stray interrupts, SD card log noise |
@@ -407,11 +407,11 @@ See [docs/audio-setup.md](docs/audio-setup.md).
 
 ## 4K at 120 Hz
 
-Without these patches, sway on my LG C1 could not switch to 3840x2160@120. The kernel log had `FRL LTS:3 timed out` and then `POST_BUF_EMPTY` errors. Everything up to 4K60 worked.
+Without these patches, sway on my LG C1 could not switch to 3840x2160@120. The kernel log filled with `POST_BUF_EMPTY` errors, and `FRL LTS:3 timed out` came a few seconds later. Everything up to 4K60 worked.
 
 The encoder driver configured the HDMI PHY while it was only checking a mode, and cached the result. sway tests a mode before it sets it, so at the real mode set the driver found nothing to do and kept its old "not FRL" flag. The board's FRL switch stayed off and the display controller's bus clock stayed at 500 MHz instead of 750.
 
-Now the check only checks, and the PHY is set up at the mode set. 3840x2160@120 and 4096x2160@120 lock at 10 Gbps on 4 lanes, also after turning the screen off and on, after a reconnect, and with audio playing. I tested one board and one TV, on the first HDMI port.
+Now the check only checks, and the PHY is set up at the mode set. 3840x2160@120 and 4096x2160@120 lock at 10 Gbps on 4 lanes, also after turning the screen off and on, after a reconnect, and during a short audio test stream. I tested one board and one TV, on the first HDMI port.
 
 Cristian Ciocaltea posted the [first upstream version of the 4K120 support](https://lore.kernel.org/all/20261223-hdmi21-frl-v1-0-ec4c74878c2e@collabora.com/) on 23 December. It still sets up the PHY from the check, and the kernel's automatic review [pointed at the same early return](https://lore.kernel.org/all/sashiko-outbox-286167@kernel.org/).
 
@@ -574,9 +574,11 @@ The BredOS project transitioned to Beryllium OS during 2026; the upstream tracke
 | 8 | Patch | LKML (linux-media) | `media: rkvdec: fix PM runtime teardown ordering in remove` (Jonas Karlman, Pavone Tested-by) | [lore.kernel.org thread](https://lore.kernel.org/all/?q=20260518145414.64514-1-pavone.lawyer@gmail.com) |
 | 9 | PR | linux-beryllium (Beryllium) | `arm64: rk3588: raise the GPU ceiling to 1 GHz through the SCMI clock` (Jonas Karlman's RFC series, rebased and measured here) | [#10](https://github.com/beryllium-org/linux-beryllium/pull/10) |
 | 10 | Package | sbc-pkgbuilds fork | `linux-beryllium-mainline` 7.2.0rc5 with the full RK3588 stack | [branch](https://github.com/dongioia/sbc-pkgbuilds/tree/linux-beryllium-mainline-7.2) |
-| 9 | Patch | LKML (sound) | `ALSA: pcm_drm_eld: rate-limit ELD parsing errors` (accepted by Takashi Iwai) | [lore.kernel.org thread](https://lore.kernel.org/all/?q=ALSA%3A+pcm_drm_eld%3A+rate-limit) |
-| 10 | PR | muffin (upstream) | Multi-GPU primary selection via udev tag | [linuxmint/muffin#811](https://github.com/linuxmint/muffin/pull/811) |
-| 11 | Issue | muffin (upstream) | Multi-GPU RK3588 (Mali-C510 + Mali-G610) bug analysis | [linuxmint/muffin#812](https://github.com/linuxmint/muffin/issues/812) |
+| 11 | Patch | LKML (sound) | `ALSA: pcm_drm_eld: rate-limit ELD parsing errors` (accepted by Takashi Iwai) | [lore.kernel.org thread](https://lore.kernel.org/all/?q=ALSA%3A+pcm_drm_eld%3A+rate-limit) |
+| 12 | PR | muffin (upstream) | Multi-GPU primary selection via udev tag | [linuxmint/muffin#811](https://github.com/linuxmint/muffin/pull/811) |
+| 13 | Issue | muffin (upstream) | Multi-GPU RK3588 (Mali-C510 + Mali-G610) bug analysis | [linuxmint/muffin#812](https://github.com/linuxmint/muffin/issues/812) |
+| 14 | PR | linux-beryllium (Beryllium) | `drm/rockchip: fix 4K at 120 Hz on HDMI` for 7.4 (open) | [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
+| 15 | PR | linux-beryllium (Beryllium) | Thirteen media, IOMMU, MMC and build fixes for 7.4, eleven of them already in mainline (open) | [#15](https://github.com/beryllium-org/linux-beryllium/pull/15) |
 
 ## Credits
 

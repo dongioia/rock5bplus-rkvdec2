@@ -33,6 +33,7 @@ With this, the same switch trains at 10 Gbps on 4 lanes and runs at
 120 Hz with none of these errors.
 
 Fixes: ba9c2fe18c17 ("drm/rockchip: dw_hdmi_qp: Switch to phy_configure()")
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
 ---
  .../gpu/drm/rockchip/dw_hdmi_qp-rockchip.c    | 89 +++++++++++--------
  1 file changed, 53 insertions(+), 36 deletions(-)

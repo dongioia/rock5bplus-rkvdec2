@@ -7,6 +7,8 @@ Subject: [PATCH 64/66] drm/display: hdmi-state-helper: Do a modeset when the
 A new EDID can move the same mode, bpc and format from TMDS to FRL, or
 to another FRL rate. Drivers only reprogram the link in a modeset, so ask
 for one in this case too.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
 ---
  drivers/gpu/drm/display/drm_hdmi_state_helper.c | 4 +++-
  1 file changed, 3 insertions(+), 1 deletion(-)
