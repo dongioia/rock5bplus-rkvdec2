@@ -9,7 +9,7 @@ Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hard
 | Feature | Status | Notes |
 |---|---|---|
 | H.264 / HEVC / VP9 / AV1 4K decode | ✅ | RKVDEC2 zero-copy (MMAP+EXPBUF). AV1 on Hantro VPU with the Verisilicon IOMMU bound (`CONFIG_VSI_IOMMU=y`) — no CMA exhaustion. VP9 on the RK3588 decoder is my patch. Beryllium's `7.4` branch has it, plain mainline and Collabora's branch do not. **VP9 Profile 2 (10-bit)** needs the patches in this repository, the first of them from [@sky-rk3588](https://github.com/sky-rk3588). In-browser HW decode works on stock Chromium 150 (VP9 green fixed upstream); `mpv --hwdec=v4l2request-copy` is the alternative |
-| HDMI 4K@60 and 4K@120 | ✅ | 4K60 uses HDMI 2.0 scrambling, 4K120 uses HDMI 2.1 FRL (4 lanes at 10 Gbps). Both are Collabora's work (Cristian Ciocaltea). 4K120 needs [three fixes of mine](#4k-at-120-hz), proposed to Beryllium in [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
+| HDMI 4K@60 and 4K@120 | ✅ | 4K60 uses HDMI 2.0 scrambling, 4K120 uses HDMI 2.1 FRL (4 lanes at 10 Gbps). Both are Collabora's work (Cristian Ciocaltea). 4K120 needs [three fixes of mine](#4k-at-120-hz), merged into Beryllium's `7.4` branch in [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
 | HDMI audio + analog (ES8316) | ✅ | PipeWire + UCM tweak |
 | GPU Panthor / Mali-G610 | ✅ | Vulkan 1.4 PanVK; **1000 MHz** via the [SCMI clock](#gpu-at-1-ghz-scmi-clock). The old 1188 MHz GPLL mux hack is gone: it panicked the MCU and was never the right mechanism |
 | Dual HDMI, Ethernet 2.5GbE, WiFi 6 (RTL8852BE), Bluetooth, HDMI-RX | ✅ | All mainline |
@@ -19,7 +19,7 @@ Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hard
 
 ## Kernel composition (Linux 7.4)
 
-The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, H.264/HEVC/VP9/AV1 decoding and `CONFIG_VSI_IOMMU=y`. On top of it I carry 66 commits, in [`patches/7.4`](patches/7.4):
+The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, H.264/HEVC/VP9/AV1 decoding and `CONFIG_VSI_IOMMU=y`. On top of it, at commit `5ae0d0bed72a`, I carry 66 commits, in [`patches/7.4`](patches/7.4). Sixteen of them have been in Beryllium's branch since 25 December, through [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) and [#15](https://github.com/beryllium-org/linux-beryllium/pull/15):
 
 | Group | Origin | Purpose |
 |---|---|---|
@@ -577,8 +577,8 @@ The BredOS project transitioned to Beryllium OS during 2026; the upstream tracke
 | 11 | Patch | LKML (sound) | `ALSA: pcm_drm_eld: rate-limit ELD parsing errors` (accepted by Takashi Iwai) | [lore.kernel.org thread](https://lore.kernel.org/all/?q=ALSA%3A+pcm_drm_eld%3A+rate-limit) |
 | 12 | PR | muffin (upstream) | Multi-GPU primary selection via udev tag | [linuxmint/muffin#811](https://github.com/linuxmint/muffin/pull/811) |
 | 13 | Issue | muffin (upstream) | Multi-GPU RK3588 (Mali-C510 + Mali-G610) bug analysis | [linuxmint/muffin#812](https://github.com/linuxmint/muffin/issues/812) |
-| 14 | PR | linux-beryllium (Beryllium) | `drm/rockchip: fix 4K at 120 Hz on HDMI` for 7.4 (open) | [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
-| 15 | PR | linux-beryllium (Beryllium) | Thirteen media, IOMMU, MMC and build fixes for 7.4, eleven of them already in mainline (open) | [#15](https://github.com/beryllium-org/linux-beryllium/pull/15) |
+| 14 | PR | linux-beryllium (Beryllium) | `drm/rockchip: fix 4K at 120 Hz on HDMI` for 7.4 (merged 25 December 2026) | [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
+| 15 | PR | linux-beryllium (Beryllium) | Thirteen media, IOMMU, MMC and build fixes for 7.4, eleven of them already in mainline (merged 25 December 2026) | [#15](https://github.com/beryllium-org/linux-beryllium/pull/15) |
 
 ## Credits
 
