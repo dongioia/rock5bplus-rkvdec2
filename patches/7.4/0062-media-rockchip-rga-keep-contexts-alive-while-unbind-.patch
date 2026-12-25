@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 14:39:50 +0000
+Subject: [PATCH 62/66] media: rockchip: rga: keep contexts alive while unbind
+ waits for them
+
+rga_unbind() waits in v4l2_m2m_suspend() for the running jobs. A
+concurrent close() of the same file waits for the same job and then
+frees the context, and v4l2_m2m_suspend() can read it afterwards.
+Hold the mutex that rga_release() takes. The interrupt handler that
+completes the jobs does not take it, so this cannot deadlock.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ drivers/media/platform/rockchip/rga/rga.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/rockchip/rga/rga.c b/drivers/media/platform/rockchip/rga/rga.c
+index e2c51360cc310..de3ef525fcdad 100644
+--- a/drivers/media/platform/rockchip/rga/rga.c
++++ b/drivers/media/platform/rockchip/rga/rga.c
+@@ -1035,8 +1035,13 @@ static void rga_unbind(struct device *dev)
+ 	v4l2_info(&rga->v4l2_dev, "Removing\n");
+ 
+ 	video_unregister_device(rga->vfd);
+-	/* Let the running jobs end, their cores and clocks are in use */
++	/*
++	 * Let the running jobs end, their cores and clocks are in use. The
++	 * mutex keeps rga_release() from freeing a context that is waited on.
++	 */
++	mutex_lock(&rga->mutex);
+ 	v4l2_m2m_suspend(rga->m2m_dev);
++	mutex_unlock(&rga->mutex);
+ 	/* rga_isr() uses the m2m device, so it must not run past this point */
+ 	for (i = 0; i < rga->num_cores; i++)
+ 		devm_free_irq(rga->cores[i]->dev, rga->cores[i]->irq,

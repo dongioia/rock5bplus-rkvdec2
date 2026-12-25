@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonas Karlman <jonas@kwiboo.se>
+Date: Fri, 17 Jul 2026 10:45:10 +0000
+Subject: [PATCH 30/66] media: rkvdec: fix clk reference leak on unbind
+
+remove() calls pm_runtime_disable() before
+pm_runtime_dont_use_autosuspend(), so the second call can never suspend
+the device: it reaches rpm_idle(), which returns -EACCES once PM runtime
+is disabled. The probe error path has had the two the other way round
+since the driver was merged.
+
+This shows up on an ordinary unbind, also of an idle device.
+__device_release_driver() resumes the device with pm_runtime_get_sync(),
+which marks it busy, and calls pm_runtime_put_sync() before .remove().
+rpm_idle() adds RPM_AUTO on its own, so that put only arms the 100ms
+autosuspend timer. pm_runtime_disable() then cancels the timer, and
+pm_runtime_reinit() relabels the device suspended without calling the
+driver back. The clk_bulk reference taken by rkvdec_runtime_resume() is
+never dropped, and a later probe does not reclaim it, so every such
+unbind leaks one enable count.
+
+Drop autosuspend first, so the callback still runs and drops the
+reference rkvdec_runtime_resume() took.
+
+The callback needs the driver data, which v4l2_device_unregister()
+clears. The previous patch moved that call to the end of remove(), so
+the callback can run here. Swapping the two PM calls without it oopses
+on unbind unless something holds a runtime PM usage count.
+
+Fixes: cd33c830448b ("media: rkvdec: Add the rkvdec driver")
+Signed-off-by: Jonas Karlman <jonas@kwiboo.se>
+[fsp: left out the move of rkvdec_v4l2_cleanup() to the end of remove(),
+ the previous patch splits it into an unregister at the start and a
+ release at the end; wrote the commit message]
+---
+ drivers/media/platform/rockchip/rkvdec/rkvdec.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec.c b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+index 5e83776dd3056..7140f591d79a3 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -1951,12 +1951,12 @@ static void rkvdec_remove(struct platform_device *pdev)
+ 	disable_irq(rkvdec->irq);
+ 	mutex_unlock(&rkvdec->mdev.req_queue_mutex);
+ 
+-	pm_runtime_disable(&pdev->dev);
+ 	pm_runtime_dont_use_autosuspend(&pdev->dev);
+ 
+ 	if (rkvdec->empty_domain)
+ 		iommu_domain_free(rkvdec->empty_domain);
+ 
++	pm_runtime_disable(&pdev->dev);
+ 	rkvdec_v4l2_release(rkvdec);
+ }
+ 

@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Wed, 2 Dec 2026 12:00:00 +0000
+Subject: [PATCH 18/66] accel/rocket: add a private wait on a BO that returns
+ the fence status
+
+Add an ioctl that waits on a private output buffer and returns the
+status of its fence, so userspace can skip the separate fence and poll
+round trip when it only needs to know that one job finished.
+
+It only works on a file that was pinned to a core first (previous
+patch), and only for a buffer that is not imported and carries exactly
+one write fence from that file. Anything else is refused. The status
+comes back as the ioctl's return code.
+
+The engine uses it for the W4 projections that already run on pinned
+cores. On my ROCK 5B+ it saved 1.3 ms per emitted token (median of three
+paired runs, about 1%).
+
+Like the pin ioctl this is private and for testing. It is not a uAPI
+proposal and the number it takes is not reserved anywhere.
+---
+ drivers/accel/rocket/rocket_drv.c     |  2 +
+ drivers/accel/rocket/rocket_gem.c     | 88 +++++++++++++++++++++++++++
+ drivers/accel/rocket/rocket_gem.h     |  1 +
+ drivers/accel/rocket/rocket_wait_bo.h | 19 ++++++
+ 4 files changed, 110 insertions(+)
+ create mode 100644 drivers/accel/rocket/rocket_wait_bo.h
+
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index 3e7153ea3334e..12b709dc65a37 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -18,6 +18,7 @@
+ 
+ #include "rocket_device.h"
+ #include "rocket_pin_core.h"
++#include "rocket_wait_bo.h"
+ #include "rocket_devfreq.h"
+ #include "rocket_drv.h"
+ #include "rocket_gem.h"
+@@ -159,6 +160,7 @@ static const struct drm_ioctl_desc rocket_drm_driver_ioctls[] = {
+ 	ROCKET_IOCTL(PREP_BO, prep_bo),
+ 	ROCKET_IOCTL(FINI_BO, fini_bo),
+ 	ROCKET_IOCTL(PIN_CORE, pin_core),
++	ROCKET_IOCTL(WAIT_BO_STATUS, wait_bo_status),
+ };
+ 
+ DEFINE_DRM_ACCEL_FOPS(rocket_accel_driver_fops);
+diff --git a/drivers/accel/rocket/rocket_gem.c b/drivers/accel/rocket/rocket_gem.c
+index 8f802df3e0f14..7ed1604e219e2 100644
+--- a/drivers/accel/rocket/rocket_gem.c
++++ b/drivers/accel/rocket/rocket_gem.c
+@@ -5,11 +5,14 @@
+ #include <drm/drm_print.h>
+ #include <drm/drm_timeout.h>
+ #include <drm/rocket_accel.h>
++#include <linux/dma-fence.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/iommu.h>
++#include <linux/wait.h>
+ 
+ #include "rocket_drv.h"
+ #include "rocket_gem.h"
++#include "rocket_wait_bo.h"
+ 
+ static void rocket_gem_bo_free(struct drm_gem_object *obj)
+ {
+@@ -167,6 +170,91 @@ int rocket_ioctl_prep_bo(struct drm_device *dev, void *data, struct drm_file *fi
+ 	return ret;
+ }
+ 
++struct rocket_fence_wait {
++	struct dma_fence_cb cb;
++	wait_queue_head_t queue;
++};
++
++static void rocket_fence_wake(struct dma_fence *fence, struct dma_fence_cb *cb)
++{
++	struct rocket_fence_wait *wait = container_of(cb, struct rocket_fence_wait, cb);
++
++	wake_up_interruptible(&wait->queue);
++}
++
++static int rocket_wait_fence_status(struct dma_fence *fence, ktime_t deadline)
++{
++	struct rocket_fence_wait wait;
++	ktime_t left;
++	int ret;
++
++	if (ktime_get() >= deadline)
++		return -ETIMEDOUT;
++	init_waitqueue_head(&wait.queue);
++	ret = dma_fence_add_callback(fence, &wait.cb, rocket_fence_wake);
++	if (!ret) {
++		left = ktime_sub(deadline, ktime_get());
++		ret = left > 0 ? wait_event_interruptible_hrtimeout(wait.queue,
++				dma_fence_is_signaled(fence), left) : -ETIME;
++		dma_fence_remove_callback(fence, &wait.cb);
++		if (ret)
++			return ret == -ETIME ? -ETIMEDOUT : ret;
++	} else if (ret != -ENOENT) {
++		return ret;
++	}
++	ret = dma_fence_get_status(fence);
++	if (ret < 0)
++		return ret;
++	if (ret != 1)
++		return -EPROTO;
++	return ktime_get() < deadline ? 0 : -ETIMEDOUT;
++}
++
++int rocket_ioctl_wait_bo_status(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	struct drm_rocket_wait_bo_status *args = data;
++	struct rocket_file_priv *priv = file->driver_priv;
++	struct dma_fence *fence = NULL, *entry;
++	struct drm_gem_object *obj;
++	struct dma_resv_iter cursor;
++	int ret;
++
++	if (args->reserved || !args->deadline_ns || args->deadline_ns > KTIME_MAX)
++		return -EINVAL;
++	if (!READ_ONCE(priv->pinned_sched))
++		return -EOPNOTSUPP;
++	obj = drm_gem_object_lookup(file, args->handle);
++	if (!obj)
++		return -ENOENT;
++	if (obj->import_attach || to_rocket_bo(obj)->vm != priv->vm) {
++		ret = -EXDEV;
++		goto put_obj;
++	}
++	ret = dma_resv_lock_interruptible(obj->resv, NULL);
++	if (ret)
++		goto put_obj;
++	/* Unlike the RCU iterator, the locked iterator retains signaled
++	 * entries. A finished writer's error must survive fast completion.
++	 */
++	ret = -ENODATA;
++	dma_resv_for_each_fence(&cursor, obj->resv, DMA_RESV_USAGE_WRITE, entry) {
++		if (fence || dma_resv_iter_usage(&cursor) != DMA_RESV_USAGE_WRITE ||
++		    entry->context != priv->sched_entity.fence_context + 1) {
++			ret = -EPROTO;
++			break;
++		}
++		fence = dma_fence_get(entry);
++		ret = 0;
++	}
++	dma_resv_unlock(obj->resv);
++	if (!ret)
++		ret = rocket_wait_fence_status(fence, ns_to_ktime(args->deadline_ns));
++	dma_fence_put(fence);
++put_obj:
++	drm_gem_object_put(obj);
++	return ret;
++}
++
+ int rocket_ioctl_fini_bo(struct drm_device *dev, void *data, struct drm_file *file)
+ {
+ 	struct drm_rocket_fini_bo *args = data;
+diff --git a/drivers/accel/rocket/rocket_gem.h b/drivers/accel/rocket/rocket_gem.h
+index e1fbbd8cf7190..cb9d40b009714 100644
+--- a/drivers/accel/rocket/rocket_gem.h
++++ b/drivers/accel/rocket/rocket_gem.h
+@@ -20,6 +20,7 @@ struct drm_gem_object *rocket_gem_create_object(struct drm_device *dev, size_t s
+ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *file);
+ 
+ int rocket_ioctl_prep_bo(struct drm_device *dev, void *data, struct drm_file *file);
++int rocket_ioctl_wait_bo_status(struct drm_device *dev, void *data, struct drm_file *file);
+ 
+ int rocket_ioctl_fini_bo(struct drm_device *dev, void *data, struct drm_file *file);
+ 
+diff --git a/drivers/accel/rocket/rocket_wait_bo.h b/drivers/accel/rocket/rocket_wait_bo.h
+new file mode 100644
+index 0000000000000..340548586061a
+--- /dev/null
++++ b/drivers/accel/rocket/rocket_wait_bo.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef _K74_PRIVATE_ROCKET_WAIT_BO_H
++#define _K74_PRIVATE_ROCKET_WAIT_BO_H
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++/* Private experiment. Absolute CLOCK_MONOTONIC deadline. One writer on a
++ * private BO; submit and retire must be serialized by the caller. Cache
++ * synchronization remains the responsibility of PREP_BO/FINI_BO.
++ */
++#define DRM_ROCKET_WAIT_BO_STATUS 0x05
++struct drm_rocket_wait_bo_status {
++	__u32 handle;
++	__u32 reserved;
++	__u64 deadline_ns;
++};
++#define DRM_IOCTL_ROCKET_WAIT_BO_STATUS \
++	_IOW('d', 0x40 + DRM_ROCKET_WAIT_BO_STATUS, struct drm_rocket_wait_bo_status)
++#endif

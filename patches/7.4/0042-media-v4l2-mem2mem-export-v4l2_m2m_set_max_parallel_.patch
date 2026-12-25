@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Mon, 27 Jul 2026 12:13:58 +0000
+Subject: [PATCH 42/66] media: v4l2-mem2mem: export
+ v4l2_m2m_set_max_parallel_jobs
+
+The multi-core RGA driver is the only caller and it builds as a module,
+so the link fails:
+
+  ERROR: modpost: "v4l2_m2m_set_max_parallel_jobs"
+  [drivers/media/platform/rockchip/rga/rockchip-rga.ko] undefined!
+
+Every other v4l2_m2m_* entry point in this file is exported. Do the same
+for this one.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ drivers/media/v4l2-core/v4l2-mem2mem.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/media/v4l2-core/v4l2-mem2mem.c b/drivers/media/v4l2-core/v4l2-mem2mem.c
+index 14ac9c85803d1..b67c9f63bbda1 100644
+--- a/drivers/media/v4l2-core/v4l2-mem2mem.c
++++ b/drivers/media/v4l2-core/v4l2-mem2mem.c
+@@ -128,6 +128,7 @@ void v4l2_m2m_set_max_parallel_jobs(struct v4l2_m2m_dev *m2m_dev,
+ {
+ 	m2m_dev->max_parallel_jobs = max_parallel_jobs;
+ }
++EXPORT_SYMBOL_GPL(v4l2_m2m_set_max_parallel_jobs);
+ 
+ struct vb2_queue *v4l2_m2m_get_vq(struct v4l2_m2m_ctx *m2m_ctx,
+ 				       enum v4l2_buf_type type)

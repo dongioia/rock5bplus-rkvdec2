@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Thu, 26 Nov 2026 14:33:51 +0000
+Subject: [PATCH 16/66] accel/rocket: park the ROCK 5B+ SCMI clock before
+ binding
+
+A headless 7.4 boot left the shared clock at 750 MHz with no Rocket driver bound. Platform probe can power a core domain before Rocket can check the rate, and clock defaults do not reliably propagate rate-set failures.
+
+On the validated ROCK 5B+ DT, verify the three available cores all name and assign the same SCMI clock at 200 MHz. Before registering the facade or driver, set the GPLL-backed DT rate and verify the uncached provider readback. Abort registration on any error without activating a core.
+
+The 200 MHz powered-off rationale and shared-clock handling follow Igor Paunovic's DVFS v2 patches 08 and 09.
+---
+ drivers/accel/rocket/rocket_drv.c | 143 ++++++++++++++++++++++++++++++
+ 1 file changed, 143 insertions(+)
+
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index b4db6d0aeb42f..417bf04ff28f9 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -7,12 +7,15 @@
+ #include <drm/drm_ioctl.h>
+ #include <drm/rocket_accel.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/err.h>
+ #include <linux/iommu.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ 
++#include <dt-bindings/clock/rockchip,rk3588-cru.h>
++
+ #include "rocket_device.h"
+ #include "rocket_devfreq.h"
+ #include "rocket_drv.h"
+@@ -403,8 +406,148 @@ static struct platform_driver rocket_driver = {
+ 	},
+ };
+ 
++#define ROCK_5B_PLUS_NPU_PARK_RATE	200000000UL
++#define ROCK_5B_PLUS_NPU_CORES		3
++
++static int __init rocket_check_park_assignment(struct device_node *node)
++{
++	struct of_phandle_args input, assigned;
++	struct device_node *transport;
++	u32 rate, protocol;
++	int index, ret;
++
++	/* Only accept the single, unambiguous u32 assignment used by this DT. */
++	if (of_property_count_u32_elems(node, "assigned-clock-rates") != 1 ||
++	    of_property_read_u32(node, "assigned-clock-rates", &rate) ||
++	    rate != ROCK_5B_PLUS_NPU_PARK_RATE ||
++	    of_count_phandle_with_args(node, "assigned-clocks", "#clock-cells") != 1 ||
++	    of_property_present(node, "assigned-clock-rates-u64") ||
++	    of_property_present(node, "assigned-clock-parents") ||
++	    of_property_present(node, "assigned-clock-sscs"))
++		return -EINVAL;
++
++	index = of_property_match_string(node, "clock-names", "npu");
++	if (index < 0)
++		return index;
++
++	ret = of_parse_phandle_with_args_map(node, "clocks", "clock", index, &input);
++	if (ret)
++		return ret;
++
++	ret = of_parse_phandle_with_args_map(node, "assigned-clocks", "clock", 0,
++					     &assigned);
++	if (ret)
++		goto put_input;
++
++	transport = of_get_parent(input.np);
++	if (input.np != assigned.np || input.args_count != 1 ||
++	    assigned.args_count != 1 || input.args[0] != SCMI_CLK_NPU ||
++	    assigned.args[0] != input.args[0] ||
++	    of_property_read_u32(input.np, "reg", &protocol) || protocol != 0x14 ||
++	    !of_device_is_compatible(transport, "arm,scmi-smc"))
++		ret = -EINVAL;
++
++	of_node_put(transport);
++	of_node_put(assigned.np);
++put_input:
++	of_node_put(input.np);
++	return ret;
++}
++
++static int __init rocket_prepark_boot_clock(void)
++{
++	struct clk *shared = NULL;
++	struct device_node *node;
++	unsigned long before, after;
++	unsigned int cores = 0;
++	struct clk_hw *hw;
++	int ret;
++
++	if (!of_machine_is_compatible("radxa,rock-5b-plus") ||
++	    !of_machine_is_compatible("rockchip,rk3588"))
++		return 0;
++	if (!IS_ENABLED(CONFIG_COMMON_CLK))
++		return -EOPNOTSUPP;
++
++	for_each_matching_node(node, dt_match) {
++		struct clk *clk;
++
++		if (!of_device_is_available(node))
++			continue;
++
++		ret = rocket_check_park_assignment(node);
++		if (ret)
++			goto put_node;
++
++		clk = of_clk_get_by_name(node, "npu");
++		if (IS_ERR(clk)) {
++			ret = PTR_ERR(clk);
++			goto put_node;
++		}
++		if (!shared) {
++			shared = clk;
++		} else {
++			bool match = clk_is_match(shared, clk);
++
++			clk_put(clk);
++			if (!match) {
++				ret = -EINVAL;
++				goto put_node;
++			}
++		}
++		cores++;
++	}
++	if (cores != ROCK_5B_PLUS_NPU_CORES) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	hw = __clk_get_hw(shared);
++	if (!hw || !(clk_hw_get_flags(hw) & CLK_GET_RATE_NOCACHE)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	/* platform_probe() attaches and can power genpd before rocket_probe(). */
++	before = clk_get_rate(shared);
++	if (!before) {
++		ret = -EIO;
++		goto out;
++	}
++	ret = clk_set_rate(shared, ROCK_5B_PLUS_NPU_PARK_RATE);
++	if (ret)
++		goto out;
++
++	/* CCF can discard the provider's set_rate error. Read hardware back. */
++	after = clk_get_rate(shared);
++	if (after != ROCK_5B_PLUS_NPU_PARK_RATE) {
++		pr_err("rocket: NPU pre-park readback %lu Hz (was %lu Hz)\n", after, before);
++		ret = -EIO;
++		goto out;
++	}
++	pr_info("rocket: NPU pre-park verified: %u cores, %lu -> %lu Hz\n",
++		cores, before, after);
++	goto out;
++
++put_node:
++	pr_err("rocket: NPU pre-park invalid clock at %pOF: %d\n", node, ret);
++	of_node_put(node);
++out:
++	clk_put(shared);
++	if (ret)
++		pr_err("rocket: NPU pre-park failed before registration: %d (%u cores)\n",
++		       ret, cores);
++	return ret;
++}
++
+ static int __init rocket_register(void)
+ {
++	int ret;
++
++	ret = rocket_prepark_boot_clock();
++	if (ret)
++		return ret;
++
+ 	drm_dev = platform_device_register_simple("rknn", -1, NULL, 0);
+ 	if (IS_ERR(drm_dev))
+ 		return PTR_ERR(drm_dev);

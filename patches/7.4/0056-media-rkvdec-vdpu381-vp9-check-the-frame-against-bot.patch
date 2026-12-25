@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 10:53:49 +0000
+Subject: [PATCH 56/66] media: rkvdec: vdpu381-vp9: check the frame against
+ both formats
+
+validate_dec_params() only compares the frame size with the CAPTURE
+format. Two mismatches get through:
+
+- The RCB buffers are sized when the OUTPUT queue starts streaming.
+  Userspace can still set a larger CAPTURE format after that, and then
+  decode frames of that size with RCB buffers that are too small, which
+  the hardware writes past. The OUTPUT format cannot change while it is
+  streaming, and the CAPTURE format is never smaller, so check the frame
+  against the OUTPUT format as well, as the H.264 and HEVC backends do.
+
+- Setting the OUTPUT format resets the CAPTURE format to NV12. If the
+  frame control already holds the same 10-bit header, setting it again is
+  not a change and does not switch the format back to NV15. The 10-bit
+  frame is then decoded with the stride of an 8-bit buffer.
+
+Reject both.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ .../rockchip/rkvdec/rkvdec-vdpu381-vp9.c      | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c
+index 86ac771163824..1f48f2bbc6179 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c
+@@ -802,6 +802,7 @@ static int validate_dec_params(struct rkvdec_ctx *ctx,
+ 			       const struct v4l2_ctrl_vp9_frame *dec_params)
+ {
+ 	unsigned int aligned_width, aligned_height;
++	u32 fourcc;
+ 	int ret;
+ 
+ 	ret = rkvdec_vp9_check_caps(ctx, dec_params->profile,
+@@ -825,6 +826,27 @@ static int validate_dec_params(struct rkvdec_ctx *ctx,
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * The RCB buffers are allocated when the OUTPUT queue starts, while
++	 * the CAPTURE format can still grow after that.
++	 */
++	if (aligned_width > ctx->coded_fmt.fmt.pix_mp.width ||
++	    aligned_height > ctx->coded_fmt.fmt.pix_mp.height) {
++		dev_err(ctx->dev->dev,
++			"resolution %ux%u exceeds the OUTPUT format\n",
++			aligned_width, aligned_height);
++		return -EINVAL;
++	}
++
++	/* The stride comes from the CAPTURE format, so the depth has to match. */
++	fourcc = dec_params->bit_depth == 10 ? V4L2_PIX_FMT_NV15 : V4L2_PIX_FMT_NV12;
++	if (ctx->decoded_fmt.fmt.pix_mp.pixelformat != fourcc) {
++		dev_err(ctx->dev->dev,
++			"bit depth %u does not match the CAPTURE format\n",
++			dec_params->bit_depth);
++		return -EINVAL;
++	}
++
+ 	if (rkvdec_vp9_segmap_size(aligned_width, aligned_height) >
+ 	    RKVDEC_VP9_MAX_SEGMAP_SIZE) {
+ 		dev_err(ctx->dev->dev,

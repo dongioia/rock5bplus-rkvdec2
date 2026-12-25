@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 18:10:27 +0000
+Subject: [PATCH 66/66] media: verisilicon: Do not leave the resets asserted on
+ remove
+
+On RK3588 the AV1 decoder lists the resets of its bus interface unit. If
+they stay asserted after remove(), powering the domain off reads the QoS
+registers behind that unit, and the kernel dies:
+
+  Internal error: synchronous external abort: 0000000096000010 [#1]  SMP
+  pc : regmap_mmio_read32le+0xc/0x24
+  ...
+  rockchip_pd_power+0xb8/0x2f0
+  _genpd_power_off+0x9c/0x1a0
+  genpd_runtime_suspend+0x10c/0x300
+
+Do not touch the resets there, nor in the probe error path. The device
+ends up as after any runtime suspend, with the clocks off and the resets
+deasserted. Asserting them for 1 us and releasing them again before the
+suspend is not an option: it hung a ROCK 5B+.
+
+Fixes: ea71631b7129 ("media: hantro: add support for reset lines")
+---
+ drivers/media/platform/verisilicon/hantro_drv.c | 8 +-------
+ 1 file changed, 1 insertion(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/verisilicon/hantro_drv.c b/drivers/media/platform/verisilicon/hantro_drv.c
+index fb99fde034daf..b427dca4253ef 100644
+--- a/drivers/media/platform/verisilicon/hantro_drv.c
++++ b/drivers/media/platform/verisilicon/hantro_drv.c
+@@ -1237,7 +1237,7 @@ static int hantro_probe(struct platform_device *pdev)
+ 	ret = clk_bulk_prepare(vpu->variant->num_clocks, vpu->clocks);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "Failed to prepare clocks\n");
+-		goto err_pm_disable_assert_reset;
++		goto err_pm_disable;
+ 	}
+ 
+ 	ret = v4l2_device_register(&pdev->dev, &vpu->v4l2_dev);
+@@ -1291,11 +1291,6 @@ static int hantro_probe(struct platform_device *pdev)
+ 	v4l2_device_unregister(&vpu->v4l2_dev);
+ err_clk_unprepare:
+ 	clk_bulk_unprepare(vpu->variant->num_clocks, vpu->clocks);
+-err_pm_disable_assert_reset:
+-	pm_runtime_dont_use_autosuspend(vpu->dev);
+-	pm_runtime_disable(vpu->dev);
+-	reset_control_assert(vpu->resets);
+-	return ret;
+ err_pm_disable:
+ 	pm_runtime_dont_use_autosuspend(vpu->dev);
+ 	pm_runtime_disable(vpu->dev);
+@@ -1331,7 +1326,6 @@ static void hantro_remove(struct platform_device *pdev)
+ 	}
+ 	v4l2_device_unregister(&vpu->v4l2_dev);
+ 	clk_bulk_unprepare(vpu->variant->num_clocks, vpu->clocks);
+-	reset_control_assert(vpu->resets);
+ }
+ 
+ static int hantro_runtime_resume(struct device *dev)

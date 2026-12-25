@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 10:53:49 +0000
+Subject: [PATCH 55/66] media: rkvdec: do not change the MV offset in TRY_FMT
+
+rkvdec_fill_decoded_pixfmt() stores the offset of the motion vectors in
+the context, and VIDIOC_TRY_FMT on the CAPTURE queue calls it too. TRY_FMT
+is allowed while streaming. If it asks for a larger size or for another
+pixel format than the one in use, the next frames are decoded with an
+offset that does not belong to their buffers, and the hardware writes the
+motion vectors past the end of them.
+
+Set the offset only where the decoded format is set.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ drivers/media/platform/rockchip/rkvdec/rkvdec.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec.c b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+index e461b9b66b32c..cbcfb8678361f 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -105,11 +105,19 @@ static void rkvdec_fill_decoded_pixfmt(struct rkvdec_ctx *ctx,
+ 
+ 	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width, pix_mp->height);
+ 
+-	ctx->colmv_offset = pix_mp->plane_fmt[0].sizeimage;
+-
+ 	pix_mp->plane_fmt[0].sizeimage += variant->ops->colmv_size(pix_mp->width, pix_mp->height);
+ }
+ 
++/* The motion vectors are stored after the picture, at the end of the buffer. */
++static void rkvdec_update_colmv_offset(struct rkvdec_ctx *ctx)
++{
++	const struct rkvdec_variant *variant = ctx->dev->variant;
++	const struct v4l2_pix_format_mplane *pix_mp = &ctx->decoded_fmt.fmt.pix_mp;
++
++	ctx->colmv_offset = pix_mp->plane_fmt[0].sizeimage -
++			    variant->ops->colmv_size(pix_mp->width, pix_mp->height);
++}
++
+ static void rkvdec_reset_fmt(struct rkvdec_ctx *ctx, struct v4l2_format *f,
+ 			     u32 fourcc)
+ {
+@@ -133,6 +141,7 @@ static void rkvdec_reset_decoded_fmt(struct rkvdec_ctx *ctx)
+ 	f->fmt.pix_mp.width = ctx->coded_fmt.fmt.pix_mp.width;
+ 	f->fmt.pix_mp.height = ctx->coded_fmt.fmt.pix_mp.height;
+ 	rkvdec_fill_decoded_pixfmt(ctx, &f->fmt.pix_mp);
++	rkvdec_update_colmv_offset(ctx);
+ }
+ 
+ static int rkvdec_try_ctrl(struct v4l2_ctrl *ctrl)
+@@ -801,6 +810,7 @@ static int rkvdec_s_capture_fmt(struct file *file, void *priv,
+ 		return ret;
+ 
+ 	ctx->decoded_fmt = *f;
++	rkvdec_update_colmv_offset(ctx);
+ 	return 0;
+ }
+ 

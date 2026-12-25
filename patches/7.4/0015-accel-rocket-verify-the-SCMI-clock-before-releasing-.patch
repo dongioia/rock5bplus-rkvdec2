@@ -1,0 +1,592 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Thu, 26 Nov 2026 14:13:42 +0000
+Subject: [PATCH 15/66] accel/rocket: verify the SCMI clock before releasing PM
+ refs
+
+Use an OPP clock callback so a mismatched or unavailable rate readback prevents down-voltage. Hold the cores and module across failed transitions until recovery proves the boot rate again. Refuse forced suspend on an unverified park, block new target updates before shutdown, and do not allow a sysfs unbind to bypass the module pin on the fixed RK3588 cores.
+---
+ drivers/accel/rocket/rocket_core.c    |   2 +
+ drivers/accel/rocket/rocket_devfreq.c | 258 +++++++++++++++-----------
+ drivers/accel/rocket/rocket_devfreq.h |  14 +-
+ drivers/accel/rocket/rocket_device.h  |   5 +-
+ drivers/accel/rocket/rocket_drv.c     |  76 ++------
+ 5 files changed, 170 insertions(+), 185 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.c b/drivers/accel/rocket/rocket_core.c
+index 717562b636cb9..77b628ffcfccb 100644
+--- a/drivers/accel/rocket/rocket_core.c
++++ b/drivers/accel/rocket/rocket_core.c
+@@ -46,6 +46,8 @@ int rocket_core_init(struct rocket_core *core)
+ 	 */
+ 	if (!core->rdev->npu_boot_rate)
+ 		core->rdev->npu_boot_rate = clk_get_rate(core->clks[ROCKET_CLK_NPU].clk);
++	if (core->rdev->npu_boot_rate != 200000000UL)
++		return dev_err_probe(dev, -EIO, "NPU clock is not at the 200 MHz boot rate\n");
+ 
+ 	core->pc_iomem = devm_platform_ioremap_resource_byname(pdev, "pc");
+ 	if (IS_ERR(core->pc_iomem)) {
+diff --git a/drivers/accel/rocket/rocket_devfreq.c b/drivers/accel/rocket/rocket_devfreq.c
+index c81887734de77..01b6b33f6ef18 100644
+--- a/drivers/accel/rocket/rocket_devfreq.c
++++ b/drivers/accel/rocket/rocket_devfreq.c
+@@ -6,6 +6,7 @@
+ #include <linux/devfreq_cooling.h>
+ #include <linux/ktime.h>
+ #include <linux/minmax.h>
++#include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+@@ -85,28 +86,114 @@ static void rocket_devfreq_release_all(struct rocket_device *rdev)
+ 		pm_runtime_put_autosuspend(rdev->cores[i].dev);
+ }
+ 
++/* The RK3588 compute clock provider is SCMI with CLK_GET_RATE_NOCACHE. */
++static int rocket_verify_rate(struct device *dev, struct clk *clk, unsigned long target)
++{
++	unsigned long rate = clk_get_rate(clk);
++
++	if (!rate || rate != target) {
++		dev_err_ratelimited(dev, "NPU clock unverified: requested %lu Hz, read %lu Hz\n",
++				    target, rate);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int rocket_set_rate_checked(struct device *dev, struct clk *clk, unsigned long freq)
++{
++	int ret;
++
++	if (!freq || freq > 1000000000UL)
++		return -EINVAL;
++
++	ret = clk_set_rate(clk, freq);
++	if (ret) {
++		dev_err_ratelimited(dev, "NPU clock change to %lu Hz failed: %d\n", freq, ret);
++		return ret;
++	}
++
++	return rocket_verify_rate(dev, clk, freq);
++}
++
++/*
++ * This must run INSIDE the OPP transaction. A failed rate readback must
++ * abort before the OPP core lowers voltage on a downward transition.
++ */
++static int rocket_opp_config_clks(struct device *dev, struct opp_table *table,
++				  struct dev_pm_opp *opp, void *data, bool down)
++{
++	struct rocket_device *rdev = dev_get_drvdata(dev);
++	struct rocket_core *owner = rdev->devfreq.owner;
++
++	if (!opp || !owner)
++		return -EINVAL;
++
++	return rocket_set_rate_checked(dev, owner->clks[ROCKET_CLK_NPU].clk,
++				       dev_pm_opp_get_freq(opp));
++}
++
+ /* Caller holds rdev->devfreq.lock. */
+ static int rocket_devfreq_set_rate(struct rocket_device *rdev, unsigned long freq)
+ {
+-	struct rocket_devfreq *rdevfreq = &rdev->devfreq;
+-	struct device *dev = rdevfreq->owner->dev;
++	struct rocket_devfreq *df = &rdev->devfreq;
++	struct device *dev = df->owner->dev;
+ 	int ret;
+ 
+ 	ret = dev_pm_opp_set_rate(dev, freq);
++	if (!ret)
++		/* OPP may skip its callback if it considers the OPP unchanged. */
++		ret = rocket_verify_rate(dev, df->owner->clks[ROCKET_CLK_NPU].clk, freq);
+ 	if (ret) {
+-		dev_err(dev, "failed to set the NPU rate to %lu Hz: %d\n", freq, ret);
++		df->recovering = true;
+ 		return ret;
+ 	}
+ 
+-	WRITE_ONCE(rdevfreq->cur_freq, freq);
++	WRITE_ONCE(df->cur_freq, freq);
++	return 0;
++}
++
++static void rocket_devfreq_drop_pinned_cores(struct rocket_device *rdev)
++{
++	rdev->devfreq.cores_held = false;
++	rocket_devfreq_release_all(rdev);
++	module_put(THIS_MODULE);
++}
++
++/* Caller holds the lock. Keep every reference on any failed transition. */
++static int rocket_devfreq_park_locked(struct rocket_device *rdev)
++{
++	struct rocket_devfreq *df = &rdev->devfreq;
++	struct device *dev = df->owner->dev;
++	struct clk *clk = df->owner->clks[ROCKET_CLK_NPU].clk;
++	int ret;
++
++	if (!df->cores_held)
++		return rocket_verify_rate(dev, clk, df->boot_freq);
++
++	/*
++	 * After a failed OPP transaction the OPP core's old rate may be
++	 * stale. First get to the lowest OPP's clock, without lowering
++	 * voltage. Only then may the OPP core reconcile its state/supply.
++	 */
++	if (df->recovering) {
++		ret = rocket_set_rate_checked(dev, clk, df->boot_freq);
++		if (ret)
++			return ret;
++	}
++	ret = rocket_devfreq_set_rate(rdev, df->boot_freq);
++	if (ret)
++		return ret;
+ 
++	df->recovering = false;
++	rocket_devfreq_drop_pinned_cores(rdev);
+ 	return 0;
+ }
+ 
+ static int rocket_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
+ {
+ 	struct rocket_device *rdev = dev_get_drvdata(dev);
+-	struct rocket_devfreq *rdevfreq = &rdev->devfreq;
++	struct rocket_devfreq *df = &rdev->devfreq;
+ 	struct dev_pm_opp *opp;
+ 	int ret;
+ 
+@@ -114,41 +201,43 @@ static int rocket_devfreq_target(struct device *dev, unsigned long *freq, u32 fl
+ 	if (IS_ERR(opp))
+ 		return PTR_ERR(opp);
+ 	dev_pm_opp_put(opp);
++	if (!*freq || *freq > 1000000000UL)
++		return -EINVAL;
++
++	guard(mutex)(&df->lock);
++	if (df->stopping)
++		return -ESHUTDOWN;
++	if (df->recovering) {
++		ret = rocket_devfreq_park_locked(rdev);
++		return ret ? ret : (*freq == df->boot_freq ? 0 : -EAGAIN);
++	}
+ 
+-	guard(mutex)(&rdevfreq->lock);
+-
+-	/*
+-	 * The governor calls this on every tick, including the ticks where it
+-	 * arrives at the rate the NPU is already running. Without this an idle
+-	 * NPU would resume all of its cores twenty times a second to set the
+-	 * rate they already have.
+-	 */
+-	if (*freq == READ_ONCE(rdevfreq->cur_freq))
+-		return 0;
++	if (*freq == READ_ONCE(df->cur_freq)) {
++		ret = rocket_verify_rate(dev, df->owner->clks[ROCKET_CLK_NPU].clk, *freq);
++		if (ret && df->cores_held)
++			df->recovering = true;
++		return ret;
++	}
+ 
+-	if (!rdevfreq->cores_held) {
++	if (!df->cores_held) {
++		ret = rocket_devfreq_park_locked(rdev);
++		if (ret)
++			return ret;
++		/* remove() cannot veto an unload; pin before leaving boot rate. */
++		if (!try_module_get(THIS_MODULE))
++			return -ENODEV;
+ 		ret = rocket_devfreq_hold_all(rdev);
+ 		if (ret) {
+-			/*
+-			 * Runtime PM is disabled on the way into system
+-			 * suspend, so this is the ordinary way for a governor
+-			 * tick that raced with it to end.
+-			 */
+-			dev_dbg(dev, "cannot resume the NPU cores to change rate: %d\n", ret);
++			module_put(THIS_MODULE);
+ 			return ret;
+ 		}
+-		rdevfreq->cores_held = true;
++		df->cores_held = true;
+ 	}
+ 
+-	ret = rocket_devfreq_set_rate(rdev, *freq);
++	if (*freq == df->boot_freq)
++		return rocket_devfreq_park_locked(rdev);
+ 
+-	/* At the boot rate the cores are free to suspend again. */
+-	if (READ_ONCE(rdevfreq->cur_freq) <= rdevfreq->boot_freq) {
+-		rdevfreq->cores_held = false;
+-		rocket_devfreq_release_all(rdev);
+-	}
+-
+-	return ret;
++	return rocket_devfreq_set_rate(rdev, *freq);
+ }
+ 
+ static int rocket_devfreq_get_dev_status(struct device *dev,
+@@ -190,20 +279,7 @@ static int rocket_devfreq_get_dev_status(struct device *dev,
+ 	return 0;
+ }
+ 
+-/*
+- * Report the rate this driver last requested, not what the firmware says.
+- * devfreq asks for the current frequency from sysfs as well, without a runtime
+- * PM reference of its own, and the answer has to be one of the rates in the
+- * OPP table or devfreq_get_freq_level() will not find it and every transition
+- * will be logged as unknown.
+- *
+- * "Requested" is the accurate word: a rate the firmware refuses does not come
+- * back as an error, because the clock framework ignores what the clock's
+- * set_rate returns and the clock stays where it was. Keeping every request to
+- * the OPP table, which names only the rates the firmware accepts, keeps a
+- * request from being refused; what is reported is still the request, not a
+- * measurement.
+- */
++/* Report the last OPP whose transition and SCMI readback both succeeded. */
+ static int rocket_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ {
+ 	struct rocket_device *rdev = dev_get_drvdata(dev);
+@@ -252,50 +328,20 @@ void rocket_devfreq_record_idle(struct rocket_core *core)
+ }
+ 
+ /*
+- * Put the clock back to the boot OPP through the OPP core. Called with no
+- * lock held, from the last core on its way down.
++ * System suspend stops the devfreq monitor before device suspend. Shutdown
++ * instead blocks target requests explicitly; .shutdown itself cannot veto
++ * a reboot. Leave refs held on error and do not attempt teardown there.
+  */
+-int rocket_devfreq_set_boot_rate(struct rocket_device *rdev)
++int rocket_devfreq_park(struct rocket_device *rdev, bool stopping)
+ {
+-	struct rocket_devfreq *rdevfreq = &rdev->devfreq;
+-	int ret;
+-
+-	ret = dev_pm_opp_set_rate(rdevfreq->owner->dev, rdevfreq->boot_freq);
+-	if (!ret)
+-		WRITE_ONCE(rdevfreq->cur_freq, rdevfreq->boot_freq);
+-
+-	return ret;
+-}
++	struct rocket_devfreq *df = &rdev->devfreq;
+ 
+-/*
+- * System suspend, called from every core's ->suspend before it is forced down.
+- * The first one to get here does the work and the rest are no-ops.
+- *
+- * It has to be every core and not just the one that owns the devfreq device.
+- * That core is suspended last, and a suspend that aborts partway - a pending
+- * wakeup, or this driver's own -EBUSY on a core that is still busy - would
+- * never reach it, leaving the clock raised over already gated islands.
+- *
+- * No governor tick can be in flight here: dpm_suspend() calls devfreq_suspend()
+- * before it walks the devices, which stops the monitor on every registered
+- * devfreq. That is also where this driver does get devfreq_suspend_device() -
+- * from the PM core, on a path that holds no runtime PM lock of ours.
+- */
+-void rocket_devfreq_suspend(struct rocket_device *rdev)
+-{
+-	struct rocket_devfreq *rdevfreq = &rdev->devfreq;
+-
+-	if (!rdevfreq->devfreq)
+-		return;
+-
+-	guard(mutex)(&rdevfreq->lock);
+-
+-	if (!rdevfreq->cores_held)
+-		return;
++	if (!df->owner)
++		return 0;
+ 
+-	rocket_devfreq_set_rate(rdev, rdevfreq->boot_freq);
+-	rdevfreq->cores_held = false;
+-	rocket_devfreq_release_all(rdev);
++	guard(mutex)(&df->lock);
++	df->stopping |= stopping;
++	return rocket_devfreq_park_locked(rdev);
+ }
+ 
+ int rocket_devfreq_init(struct rocket_device *rdev)
+@@ -304,6 +350,7 @@ int rocket_devfreq_init(struct rocket_device *rdev)
+ 	static const char * const supplies[] = { "npu", NULL };
+ 	struct dev_pm_opp_config config = {
+ 		.clk_names = clk_names,
++		.config_clks = rocket_opp_config_clks,
+ 		.regulator_names = supplies,
+ 	};
+ 	struct rocket_devfreq *rdevfreq = &rdev->devfreq;
+@@ -395,26 +442,23 @@ int rocket_devfreq_init(struct rocket_device *rdev)
+ 		goto err_remove_table;
+ 	}
+ 
+-	/*
+-	 * From here on the boot rate is the OPP it maps to. The raw rate is
+-	 * the firmware's number and need not be in the table at all.
+-	 */
++	/* The RK3588 boot rate is the lowest OPP; never round it upwards. */
++	if (freq != rdev->npu_boot_rate || freq != 200000000UL) {
++		dev_pm_opp_put(opp);
++		ret = dev_err_probe(dev, -EINVAL, "NPU boot OPP is not 200 MHz\n");
++		goto err_remove_table;
++	}
+ 	rdevfreq->boot_freq = freq;
++	rdevfreq->owner = owner;
++	rdevfreq->stopping = false;
++	rdevfreq->recovering = false;
+ 
+-	/*
+-	 * Program the supply for the rate the NPU is already running, so that
+-	 * the regulator is not switched off underneath it by
+-	 * regulator_late_cleanup(). That OPP is the boot rate rounded up to
+-	 * the table, so this may raise the clock, and a raised clock is only
+-	 * ever programmed with every core held: the same rule as ->target().
+-	 */
+ 	ret = rocket_devfreq_hold_all(rdev);
+ 	if (ret) {
+ 		dev_pm_opp_put(opp);
+-		dev_err_probe(dev, ret,
+-			      "cannot resume the NPU cores to set the initial OPP\n");
+ 		goto err_remove_table;
+ 	}
++	/* No frequency raise is possible here; target is verified boot rate. */
+ 	ret = dev_pm_opp_set_opp(dev, opp);
+ 	rocket_devfreq_release_all(rdev);
+ 	dev_pm_opp_put(opp);
+@@ -424,7 +468,6 @@ int rocket_devfreq_init(struct rocket_device *rdev)
+ 	}
+ 
+ 	rdevfreq->cur_freq = freq;
+-	rdevfreq->owner = owner;
+ 	rocket_devfreq_profile.initial_freq = freq;
+ 
+ 	/*
+@@ -469,6 +512,7 @@ int rocket_devfreq_init(struct rocket_device *rdev)
+ 	return 0;
+ 
+ err_remove_table:
++	rdevfreq->owner = NULL;
+ 	mutex_destroy(&rdevfreq->lock);
+ 	dev_pm_opp_of_remove_table(dev);
+ err_clear_config:
+@@ -487,6 +531,8 @@ void rocket_devfreq_fini(struct rocket_device *rdev)
+ 		return;
+ 
+ 	dev = rdevfreq->owner->dev;
++	scoped_guard(mutex, &rdevfreq->lock)
++		rdevfreq->stopping = true;
+ 
+ 	if (rdevfreq->cooling) {
+ 		devfreq_cooling_unregister(rdevfreq->cooling);
+@@ -496,18 +542,8 @@ void rocket_devfreq_fini(struct rocket_device *rdev)
+ 	devfreq_remove_device(rdevfreq->devfreq);
+ 	rdevfreq->devfreq = NULL;
+ 
+-	/*
+-	 * Lower the clock before letting go of the cores, not after: a core
+-	 * that suspends while the clock is still raised would be unable to
+-	 * come back.
+-	 */
+-	scoped_guard(mutex, &rdevfreq->lock) {
+-		if (rdevfreq->cores_held) {
+-			rocket_devfreq_set_rate(rdev, rdevfreq->boot_freq);
+-			rdevfreq->cores_held = false;
+-			rocket_devfreq_release_all(rdev);
+-		}
+-	}
++	/* A raised/unverified transition owns a module ref and bars removal. */
++	WARN_ON_ONCE(rdevfreq->cores_held);
+ 
+ 	/*
+ 	 * Undo the OPP setup by hand, in the reverse order. Everything above
+diff --git a/drivers/accel/rocket/rocket_devfreq.h b/drivers/accel/rocket/rocket_devfreq.h
+index 26a3749078b9f..89e6365b5a14d 100644
+--- a/drivers/accel/rocket/rocket_devfreq.h
++++ b/drivers/accel/rocket/rocket_devfreq.h
+@@ -42,15 +42,10 @@ struct rocket_devfreq {
+ 	struct mutex lock;
+ 	unsigned long cur_freq;
+ 	bool cores_held;
++	bool recovering;
++	bool stopping;
+ 
+-	/*
+-	 * The boot rate as an OPP: the lowest rate in the table that is not
+-	 * below rdev->npu_boot_rate. The raw boot rate is whatever the firmware
+-	 * reported at probe and need not be in the table, and comparing
+-	 * cur_freq against a rate that is not in the table would leave the
+-	 * cores held for good after the first change. Everything here compares
+-	 * against and returns to this instead.
+-	 */
++	/* Verified hardware boot rate, which must be the lowest OPP. */
+ 	unsigned long boot_freq;
+ 
+ 	/* Guards the utilisation fields of every core. */
+@@ -59,8 +54,7 @@ struct rocket_devfreq {
+ 
+ int rocket_devfreq_init(struct rocket_device *rdev);
+ void rocket_devfreq_fini(struct rocket_device *rdev);
+-void rocket_devfreq_suspend(struct rocket_device *rdev);
+-int rocket_devfreq_set_boot_rate(struct rocket_device *rdev);
++int rocket_devfreq_park(struct rocket_device *rdev, bool stopping);
+ void rocket_devfreq_record_busy(struct rocket_core *core);
+ void rocket_devfreq_record_idle(struct rocket_core *core);
+ 
+diff --git a/drivers/accel/rocket/rocket_device.h b/drivers/accel/rocket/rocket_device.h
+index a91d5a9b09ed3..4f7e9aa19555a 100644
+--- a/drivers/accel/rocket/rocket_device.h
++++ b/drivers/accel/rocket/rocket_device.h
+@@ -32,12 +32,9 @@ struct rocket_device {
+ 	 * single core. Whoever needs the clock uses the handle of the core it
+ 	 * was called for, which is bound for as long as the call lasts.
+ 	 *
+-	 * npu_boot_rate is the rate the clock was left at before the driver
+-	 * touched it, and active_cores counts the cores that are runtime
+-	 * resumed right now.
++	 * npu_boot_rate is the verified rate before the driver touched it.
+ 	 */
+ 	unsigned long npu_boot_rate;
+-	atomic_t active_cores;
+ 
+ 	struct rocket_devfreq devfreq;
+ };
+diff --git a/drivers/accel/rocket/rocket_drv.c b/drivers/accel/rocket/rocket_drv.c
+index d209a07a2263e..b4db6d0aeb42f 100644
+--- a/drivers/accel/rocket/rocket_drv.c
++++ b/drivers/accel/rocket/rocket_drv.c
+@@ -314,41 +314,6 @@ static int find_core_for_dev(struct device *dev)
+ 	return -1;
+ }
+ 
+-/*
+- * Put the compute clock back where the bootloader had it. The cores share
+- * this clock, so this is only correct once none of them is running any more.
+- *
+- * Lowering the rate is safe with the power islands down as long as the boot
+- * rate is one the firmware serves from GPLL, which on the RK3588 is the
+- * 200 MHz the devicetree pins: for that rate the firmware touches only the
+- * CRU clock selectors, none of the NPU's own registers.
+- */
+-static void rocket_npu_restore_boot_rate(struct rocket_core *core)
+-{
+-	struct rocket_device *rdev = core->rdev;
+-	int err;
+-
+-	if (!rdev->npu_boot_rate)
+-		return;
+-
+-	/*
+-	 * Go through the OPP core once there is a table, never behind its
+-	 * back: it caches the OPP it last applied and skips a request for that
+-	 * same OPP, so a raw clk_set_rate() here would make the next request
+-	 * for the raised rate a silent no-op, with sysfs reporting a rate the
+-	 * hardware was not running.
+-	 */
+-	if (rdev->devfreq.owner)
+-		err = rocket_devfreq_set_boot_rate(rdev);
+-	else
+-		err = clk_set_rate(core->clks[ROCKET_CLK_NPU].clk, rdev->npu_boot_rate);
+-
+-	if (err)
+-		dev_warn(core->dev,
+-			 "failed to restore the NPU boot rate of %lu Hz: %d\n",
+-			 rdev->npu_boot_rate, err);
+-}
+-
+ static int rocket_device_runtime_resume(struct device *dev)
+ {
+ 	struct rocket_device *rdev = dev_get_drvdata(dev);
+@@ -364,8 +329,6 @@ static int rocket_device_runtime_resume(struct device *dev)
+ 		return err;
+ 	}
+ 
+-	atomic_inc(&rdev->active_cores);
+-
+ 	return 0;
+ }
+ 
+@@ -380,10 +343,12 @@ static int rocket_device_runtime_suspend(struct device *dev)
+ 	if (!rocket_job_is_idle(&rdev->cores[core]))
+ 		return -EBUSY;
+ 
+-	clk_bulk_disable_unprepare(ARRAY_SIZE(rdev->cores[core].clks), rdev->cores[core].clks);
++	/* Also veto autosuspend if an otherwise quiet SCMI read fails. */
++	if (!rdev->npu_boot_rate ||
++	    clk_get_rate(rdev->cores[core].clks[ROCKET_CLK_NPU].clk) != rdev->npu_boot_rate)
++		return -EBUSY;
+ 
+-	if (atomic_dec_and_test(&rdev->active_cores))
+-		rocket_npu_restore_boot_rate(&rdev->cores[core]);
++	clk_bulk_disable_unprepare(ARRAY_SIZE(rdev->cores[core].clks), rdev->cores[core].clks);
+ 
+ 	return 0;
+ }
+@@ -391,6 +356,7 @@ static int rocket_device_runtime_suspend(struct device *dev)
+ static int rocket_device_suspend(struct device *dev)
+ {
+ 	struct rocket_device *rdev = dev_get_drvdata(dev);
++	int ret;
+ 
+ 	/*
+ 	 * pm_runtime_force_suspend() below powers this core down whatever the
+@@ -398,7 +364,9 @@ static int rocket_device_suspend(struct device *dev)
+ 	 * is raised do not hold it off. Put the rate back first; the call is a
+ 	 * no-op on every core after the first.
+ 	 */
+-	rocket_devfreq_suspend(rdev);
++	ret = rocket_devfreq_park(rdev, false);
++	if (ret)
++		return ret;
+ 
+ 	return pm_runtime_force_suspend(dev);
+ }
+@@ -408,32 +376,18 @@ EXPORT_GPL_DEV_PM_OPS(rocket_pm_ops) = {
+ 	SYSTEM_SLEEP_PM_OPS(rocket_device_suspend, pm_runtime_force_resume)
+ };
+ 
+-/*
+- * A kexec hands the next kernel whatever rate is set here, and that kernel
+- * will power the islands up before it looks at the clock.
+- *
+- * Take the devfreq device down before restoring the rate rather than after.
+- * Nothing freezes workqueues on this path, so a governor tick that landed
+- * after the restore would raise the clock straight back up and hand on exactly
+- * what this is here to prevent.
+- *
+- * The hook runs once per core. After the first call the devfreq device is
+- * gone, and each later restore asks the clock for the rate it already has,
+- * which the clock framework drops before it reaches the firmware.
+- */
++/* The shutdown API is void; keep islands pinned if parking fails. */
+ static void rocket_shutdown(struct platform_device *pdev)
+ {
+ 	struct rocket_device *rdev = dev_get_drvdata(&pdev->dev);
+-	int core;
++	int ret;
+ 
+ 	if (!rdev)
+ 		return;
+ 
+-	rocket_devfreq_fini(rdev);
+-
+-	core = find_core_for_dev(&pdev->dev);
+-	if (core >= 0)
+-		rocket_npu_restore_boot_rate(&rdev->cores[core]);
++	ret = rocket_devfreq_park(rdev, true);
++	if (ret)
++		dev_crit(&pdev->dev, "NPU clock shutdown not verified: %d; PM refs retained\n", ret);
+ }
+ 
+ static struct platform_driver rocket_driver = {
+@@ -444,6 +398,8 @@ static struct platform_driver rocket_driver = {
+ 		.name = "rocket",
+ 		.pm = pm_ptr(&rocket_pm_ops),
+ 		.of_match_table = dt_match,
++		/* Match fixed DT devices; don't allow sysfs unbind past the PM pin. */
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ 

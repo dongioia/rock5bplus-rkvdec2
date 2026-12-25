@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 10:53:49 +0000
+Subject: [PATCH 51/66] media: rockchip: rga: undo everything when the cores
+ are unbound
+
+The master device outlives its cores: unbinding one core unbinds the
+master, and binding the core again calls rga_bind() once more on the same
+struct rockchip_rga. Several things are not put back in between:
+
+- v4l2_device_unregister() clears the driver data of the master, because
+  v4l2_dev is the first member of struct rockchip_rga. The next rga_bind()
+  passes a NULL rga to the cores, which dereference it.
+
+- num_cores keeps its value, so the next bind stores the cores past the
+  end of cores[].
+
+- The other cores stay attached to the IOMMU domain of the first one, and
+  attaching them again fails with -EBUSY.
+
+Add an unbind callback for the cores that drops num_cores and detaches the
+IOMMU, and restore the driver data. Also unbind the cores when rga_bind()
+fails after component_bind_all(), and drop the runtime PM usage count when
+the IOMMU attach fails. iommu_get_domain_for_dev() returns NULL and not an
+error pointer when there is no IOMMU, so check for that.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ drivers/media/platform/rockchip/rga/rga.c | 59 ++++++++++++++++++-----
+ 1 file changed, 46 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rga/rga.c b/drivers/media/platform/rockchip/rga/rga.c
+index 5a6a42c02390a..e2651585fc449 100644
+--- a/drivers/media/platform/rockchip/rga/rga.c
++++ b/drivers/media/platform/rockchip/rga/rga.c
+@@ -753,6 +753,15 @@ static int rga_parse_dt(struct rga_core *core)
+ 	return 0;
+ }
+ 
++/* Give a core that uses the domain of the first core its own domain back. */
++static void rga_core_detach_iommu(struct rga_core *core)
++{
++	struct iommu_domain *domain = iommu_get_domain_for_dev(core->dev);
++
++	if (domain)
++		iommu_detach_device(domain, core->dev);
++}
++
+ static int rga_core_bind(struct device *dev, struct device *master, void *data)
+ {
+ 	struct rockchip_rga *rga = data;
+@@ -775,14 +784,12 @@ static int rga_core_bind(struct device *dev, struct device *master, void *data)
+ 		/* Attach to the first cores iommu */
+ 		struct iommu_domain *domain = iommu_get_domain_for_dev(rga->cores[0]->dev);
+ 
+-		if (IS_ERR(domain)) {
+-			dev_err(core->dev, "Couldn't get domain of the first core\n");
+-			return PTR_ERR(domain);
+-		}
+-		ret = iommu_attach_device(domain, core->dev);
+-		if (ret) {
+-			dev_err(core->dev, "Couldn't attach to the domain of the first core\n");
+-			return ret;
++		if (domain) {
++			ret = iommu_attach_device(domain, core->dev);
++			if (ret) {
++				dev_err(core->dev, "Couldn't attach to the domain of the first core\n");
++				goto put_pm;
++			}
+ 		}
+ 
+ 		/* we are not the first core, expect that we have the same version */
+@@ -800,6 +807,8 @@ static int rga_core_bind(struct device *dev, struct device *master, void *data)
+ 			       dev_name(core->dev), core);
+ 	if (ret < 0) {
+ 		dev_err(core->dev, "failed to request irq\n");
++		if (rga->num_cores)
++			rga_core_detach_iommu(core);
+ 		goto put_pm;
+ 	}
+ 
+@@ -811,8 +820,19 @@ static int rga_core_bind(struct device *dev, struct device *master, void *data)
+ 	return ret;
+ }
+ 
++static void rga_core_unbind(struct device *dev, struct device *master,
++			    void *data)
++{
++	struct rockchip_rga *rga = data;
++
++	/* The cores are unbound in reverse order, so the first one is last. */
++	if (--rga->num_cores)
++		rga_core_detach_iommu(dev_get_drvdata(dev));
++}
++
+ static const struct component_ops rga_core_ops = {
+ 	.bind = rga_core_bind,
++	.unbind = rga_core_unbind,
+ };
+ 
+ static int rga_core_probe(struct platform_device *pdev)
+@@ -929,6 +949,17 @@ static struct platform_driver rga_core_pdrv = {
+ 	},
+ };
+ 
++static void rga_v4l2_unregister(struct device *dev, struct rockchip_rga *rga)
++{
++	v4l2_device_unregister(&rga->v4l2_dev);
++	/*
++	 * v4l2_dev is the first member of struct rockchip_rga, so the call
++	 * above takes the driver data for its own and clears it. The next
++	 * rga_bind() needs it.
++	 */
++	dev_set_drvdata(dev, rga);
++}
++
+ static int rga_bind(struct device *dev)
+ {
+ 	struct rockchip_rga *rga = dev_get_drvdata(dev);
+@@ -943,7 +974,7 @@ static int rga_bind(struct device *dev)
+ 
+ 	ret = v4l2_device_register(dev, &rga->v4l2_dev);
+ 	if (ret)
+-		return ret;
++		goto unbind_cores;
+ 	vfd = video_device_alloc();
+ 	if (!vfd) {
+ 		v4l2_err(&rga->v4l2_dev, "Failed to allocate video device\n");
+@@ -981,7 +1012,9 @@ static int rga_bind(struct device *dev)
+ rel_vdev:
+ 	video_device_release(vfd);
+ unreg_v4l2_dev:
+-	v4l2_device_unregister(&rga->v4l2_dev);
++	rga_v4l2_unregister(dev, rga);
++unbind_cores:
++	component_unbind_all(dev, rga);
+ 	return ret;
+ }
+ 
+@@ -998,12 +1031,12 @@ static void rga_unbind(struct device *dev)
+ 		devm_free_irq(rga->cores[i]->dev, rga->cores[i]->irq,
+ 			      rga->cores[i]);
+ 	v4l2_m2m_release(rga->m2m_dev);
+-	v4l2_device_unregister(&rga->v4l2_dev);
++	rga_v4l2_unregister(dev, rga);
+ 
+-	component_unbind_all(dev, NULL);
++	component_unbind_all(dev, rga);
+ }
+ 
+-struct component_master_ops rga_master_ops = {
++static const struct component_master_ops rga_master_ops = {
+ 	.bind = rga_bind,
+ 	.unbind = rga_unbind,
+ };

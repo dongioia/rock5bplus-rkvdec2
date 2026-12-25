@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Tue, 21 Jul 2026 13:57:44 +0000
+Subject: [PATCH 26/66] media: rkvdec: vdpu381-vp9: reject unsupported VP9
+ profiles and bit depths
+
+The VDPU381 VP9 backend only produces 4:2:0 output, as NV12 for 8-bit or
+NV15 for 10-bit. VP9 profiles 1 and 3 carry 4:2:2, 4:4:0 or 4:4:4 content,
+and profile 2 also permits 12-bit. None of that fits a capture buffer this
+driver allocates.
+
+Nothing rejected those streams. validate_dec_params() checked only the
+resolution, and rkvdec_vp9_get_image_fmt() derives the output format from
+the bit depth alone, returning RKVDEC_IMG_FMT_ANY for a depth it does not
+know, which imposes no constraint. The VP9_PROFILE menu control does carry
+a menu_skip_mask for profile 1, but it is a different control from
+V4L2_CID_STATELESS_VP9_FRAME and the decode path never consults it.
+
+A profile 1 stream was therefore decoded as if it were 4:2:0, handing
+userspace silently corrupted chroma. A 12-bit profile 2 stream is worse:
+get_mv_base_addr() and config_ref_registers() derive the plane stride from
+the bitstream bit depth, so the motion vector and reference addresses are
+programmed past the end of the allocated plane. Decoding
+vp92-2-20-12bit-yuv420 from the fluster VP9-TEST-VECTORS-HIGH suite on a
+Rock 5B+ faults the IOMMU on a write and leaves the core stalled:
+
+  rk_iommu fdc38700.iommu: Page fault at 0x00000000da4ec000 of type write
+  rk_iommu fdc38700.iommu: Enable stall request timed out, status: 0x00001d
+
+Validate the combination from a try_ctrl handler, as the H264 backends
+already do for the SPS, so userspace is told at VIDIOC_S_EXT_CTRLS time
+and before it queues a buffer, and keep the check on the decode path as a
+backstop.
+
+Tested on a Rock 5B+. On VP9-TEST-VECTORS-HIGH, vp92-2-20-12bit-yuv420 no
+longer faults the IOMMU and vp92-2-20-10bit-yuv420 still decodes bit-exact.
+On VP9-TEST-VECTORS, vp91-2-04-yuv422 and vp91-2-04-yuv444 now report an
+error to userspace instead of decoding to mismatching output, and the suite
+is unchanged at 224/305 with those two vectors the only ones to change
+state.
+
+Fixes: 0f904e44dc4b ("media: rkvdec: add VP9 VDPU381 decoder support")
+[pavone.lawyer@gmail.com: ported to 7.4. Dropped the profile != 0 check
+ from commit 47f138cbc320 ("media: rkvdec: reject unsupported VDPU381 VP9 profiles")
+ in validate_dec_params(), it would keep rejecting profile 2;
+ rkvdec_vp9_check_caps() replaces it and also rejects 12-bit. The strides
+ no longer come from the bit depth here, so reworded the comment.]
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ .../rockchip/rkvdec/rkvdec-vdpu381-vp9.c      | 44 ++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c
+index 481d6ca9a8528..5f375b725fd27 100644
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-vp9.c
+@@ -767,13 +767,40 @@ static void config_registers(struct rkvdec_ctx *ctx,
+ 	rkvdec_write_regs(ctx);
+ }
+ 
++static int rkvdec_vp9_check_caps(struct rkvdec_ctx *ctx, u8 profile, u8 bit_depth)
++{
++	/*
++	 * The decoder only outputs 4:2:0 8-bit (NV12) or 4:2:0 10-bit (NV15).
++	 * Profiles 1 and 3 carry 4:2:2, 4:4:0 or 4:4:4 content, and profile 2
++	 * also allows 12-bit. Neither is representable in a capture buffer
++	 * this driver can allocate, and neither is rejected anywhere else:
++	 * the VP9_PROFILE menu control is independent of the stateless frame
++	 * control read here, and rkvdec_vp9_get_image_fmt() returns
++	 * RKVDEC_IMG_FMT_ANY for a bit depth it does not know, which imposes
++	 * no constraint at all. A 12-bit stream would then be decoded into a
++	 * buffer laid out for 8-bit or 10-bit samples.
++	 */
++	if ((profile != 0 && profile != 2) ||
++	    (bit_depth != 8 && bit_depth != 10)) {
++		dev_err_ratelimited(ctx->dev->dev,
++				    "unsupported profile %u bit depth %u\n",
++				    profile, bit_depth);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int validate_dec_params(struct rkvdec_ctx *ctx,
+ 			       const struct v4l2_ctrl_vp9_frame *dec_params)
+ {
+ 	unsigned int aligned_width, aligned_height;
++	int ret;
+ 
+-	if (dec_params->profile != 0)
+-		return -EINVAL;
++	ret = rkvdec_vp9_check_caps(ctx, dec_params->profile,
++				    dec_params->bit_depth);
++	if (ret)
++		return ret;
+ 
+ 	aligned_width = round_up(dec_params->frame_width_minus_1 + 1, 64);
+ 	aligned_height = round_up(dec_params->frame_height_minus_1 + 1, 64);
+@@ -1154,7 +1181,20 @@ rkvdec_vp9_get_image_fmt(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
+ 	}
+ }
+ 
++static int rkvdec_vp9_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
++{
++	if (ctrl->id == V4L2_CID_STATELESS_VP9_FRAME) {
++		const struct v4l2_ctrl_vp9_frame *frame = ctrl->p_new.p_vp9_frame;
++
++		return rkvdec_vp9_check_caps(ctx, frame->profile,
++					     frame->bit_depth);
++	}
++
++	return 0;
++}
++
+ const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_vp9_fmt_ops = {
++	.try_ctrl = rkvdec_vp9_try_ctrl,
+ 	.adjust_fmt = rkvdec_vp9_adjust_fmt,
+ 	.start = rkvdec_vp9_start,
+ 	.stop = rkvdec_vp9_stop,

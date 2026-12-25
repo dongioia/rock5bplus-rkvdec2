@@ -1,46 +1,78 @@
 # Rock 5B+ Mainline Kernel — Full Hardware Support
 
-Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hardware video decode, HDMI 2.0 4K@60Hz, HDMI audio, a 1 GHz GPU, and an RK3588-aware Chromium build.
+Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hardware video decode, HDMI up to 4K at 120 Hz, HDMI audio, a 1 GHz GPU, and an RK3588-aware Chromium build.
 
-> **Status (2026-07-27)**: Linux **7.2-rc5** running on Rock 5B+ (`7.2.0-rc5+`), built on [Collabora's `rockchip-devel`](https://gitlab.collabora.com/hardware-enablement/rockchip-3588/linux/-/tree/rockchip-devel) squashed onto `v7.2-rc5`. Their pinned `rockchip-v7.1` branch is frozen, so this tree follows `rockchip-devel`, which brings HDMI 2.0 SCDC scrambling, HDMI 2.1 FRL, the DisplayPort controller with audio and runtime PM, the reworked USBDP PHY and PCIe power management. **The GPU now runs at 1000 MHz instead of 850**, through four commits of Jonas Karlman's RFC series that move the Mali core clock to the SCMI clock (see [GPU at 1 GHz](#gpu-at-1-ghz-scmi-clock)): 1000 MHz sustained at the stock 850 mV, glmark2 2368, 58 C with no throttling. Also new: HDMI RX audio capture as an ALSA card, the RK3588 crypto engine (ten algorithms), and both RGA3 cores behind one video device. `CONFIG_VSI_IOMMU=y` keeps AV1 allocating through the IOMMU instead of exhausting CMA. VP9 decode is unchanged at 224/305 on the fluster suite, the same score as the 7.1 build. The kernel deploys into its own isolated slot so it never overwrites an existing kernel. **Stock ArchLinuxARM Chromium 150** plays VP9 / H.264 / HEVC / AV1 in hardware with a clean picture. The 7.1 stack stays documented below and remains valid; the 1 GHz GPU work is proposed for it in [linux-beryllium#10](https://github.com/beryllium-org/linux-beryllium/pull/10).
+> **Status (25 December 2026)**: Linux **7.4** on the Rock 5B+, built on [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4), which carries Collabora's `rockchip-v7.4` work, plus the commits listed [below](#kernel-composition-linux-74). GPU and NPU run at 1000 MHz. The Cortex-A76 cores reach 2.26 GHz instead of 2.17 at the same voltage. The NPU now runs a 4-billion-parameter language model with open drivers only: see [rk3588-npu](https://github.com/dongioia/rk3588-npu). The 7.2 and 7.1 notes stay below where they still apply.
 
 ## What works
 
 | Feature | Status | Notes |
 |---|---|---|
-| H.264 / HEVC / VP9 / AV1 4K decode | ✅ | RKVDEC2 zero-copy (MMAP+EXPBUF). AV1 on Hantro VPU with the Verisilicon IOMMU bound (`CONFIG_VSI_IOMMU=y`) — no CMA exhaustion. **VP9 on VDPU381 is a downstream restore** (not in the Collabora base — see kernel composition). **VP9 Profile 2 (10-bit)** decodes in HW too, via a patch from [@sky-rk3588](https://github.com/sky-rk3588). In-browser HW decode works on stock Chromium 150 (VP9 green fixed upstream); `mpv --hwdec=v4l2request-copy` is the alternative |
-| HDMI 2.0 4K@60Hz | ✅ | SCDC scrambling v4 (Ciocaltea, Collabora) |
+| H.264 / HEVC / VP9 / AV1 4K decode | ✅ | RKVDEC2 zero-copy (MMAP+EXPBUF). AV1 on Hantro VPU with the Verisilicon IOMMU bound (`CONFIG_VSI_IOMMU=y`) — no CMA exhaustion. VP9 on the RK3588 decoder is my patch. Beryllium's `7.4` branch has it, plain mainline and Collabora's branch do not. **VP9 Profile 2 (10-bit)** needs the patches in this repository, the first of them from [@sky-rk3588](https://github.com/sky-rk3588). In-browser HW decode works on stock Chromium 150 (VP9 green fixed upstream); `mpv --hwdec=v4l2request-copy` is the alternative |
+| HDMI 4K@60 and 4K@120 | ✅ | 4K60 uses HDMI 2.0 scrambling, 4K120 uses HDMI 2.1 FRL (4 lanes at 10 Gbps). Both are Collabora's work (Cristian Ciocaltea). 4K120 needs [three fixes of mine](#4k-at-120-hz) that are only in this tree so far |
 | HDMI audio + analog (ES8316) | ✅ | PipeWire + UCM tweak |
 | GPU Panthor / Mali-G610 | ✅ | Vulkan 1.4 PanVK; **1000 MHz** via the [SCMI clock](#gpu-at-1-ghz-scmi-clock). The old 1188 MHz GPLL mux hack is gone: it panicked the MCU and was never the right mechanism |
 | Dual HDMI, Ethernet 2.5GbE, WiFi 6 (RTL8852BE), Bluetooth, HDMI-RX | ✅ | All mainline |
-| NPU (3 cores) | ✅ kernel | Rocket driver enabled and probing (`/dev/accel/accel0`). Open-source Rocket+Teflon: basic CNN. Full ops need proprietary RKNN+BSP |
-| RGA2 | ✅ | mem2mem 2D blit/scale/CSC. RGA3 multi-core still pending upstream (Pengutronix) |
+| NPU (3 cores, 1 GHz) | ✅ | Rocket driver with frequency scaling and recovery after a stuck job. Runs Qwen3.5-4B with open drivers through [rk3588-npu](https://github.com/dongioia/rk3588-npu); small vision models through Mesa Teflon |
+| RGA2, RGA3 | ✅ | mem2mem 2D blit/scale/CSC. Both RGA3 cores sit behind one video device, with Sven Püschel's series that is still under review upstream |
+| Cortex-A76 at 2.26 GHz | ✅ opt-in | `cpu-ring` module, see [CPU clocks](#cpu-clocks) |
 
-## Kernel composition (Linux 7.1 — `beryllium-complete`)
+## Kernel composition (Linux 7.4)
 
-The current kernel is [Collabora's `rockchip-v7.1`](https://gitlab.collabora.com/hardware-enablement/rockchip-3588/linux/-/tree/rockchip-v7.1) (a pinned 7.1.0 branch, not the rebasing `rockchip-devel`) plus a small downstream set. Most of the RK3588 video and display enablement — refactored RKVDEC2 (VDPU381/383 H.264/HEVC), Hantro AV1, VOP2, `dw-hdmi-qp` + FRL, RGA2, IOMMU including the `vsi-iommu` driver — comes from the base. The base does **not** carry VP9 for VDPU381 (it was never upstreamed); that backend is restored downstream (see below).
+The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, H.264/HEVC/VP9/AV1 decoding and `CONFIG_VSI_IOMMU=y`. On top of it I carry 66 commits, in [`patches/7.4`](patches/7.4):
 
-| Item | Source | Purpose |
+| Group | Origin | Purpose |
 |---|---|---|
-| Collabora `rockchip-v7.1` (base) | [Collabora](https://gitlab.collabora.com/hardware-enablement/rockchip-3588) | RKVDEC2 H.264/HEVC (VDPU381/383), Hantro AV1, VOP2, dw-hdmi-qp + HDMI 2.1 FRL, `samsung-hdptx`, USBDP, PCIe, RGA2, IOMMU. **No VP9 on VDPU381** (never upstreamed) |
-| VP9 VDPU381 backend (restore) | this repo | `media: rkvdec: add VP9 VDPU381 decoder support` (based on dvab-sarma) + altref/segmap 2K+ fix. Re-adds the VP9 entry to `vdpu381_coded_fmts[]` + the `rkvdec-vdpu381-vp9.c` backend the base lacks. Restores `/dev/video0` VP9 (`VP9F`) + `v4l2slvp9dec`. Validated: HW decode clean in mpv (`--hwdec=v4l2request-copy`) and GStreamer |
-| VP9 Profile 2 (10-bit) | [@sky-rk3588](https://github.com/sky-rk3588), tested here | Adds Profile 2 + `NV15` 10-bit output to the VDPU381 VP9 backend: `get_image_fmt()` picks NV12/NV15 from the frame `bit_depth`, stride taken from the buffer `bytesperline`, and `image_fmt` defaults to 8-bit for VP9 so Chromium's zero-copy import stays clean. 10-bit VP9 decodes in HW via `v4l2slvp9dec` / mpv; validated on Rock 5B+ (8-bit unchanged, no IOMMU faults). Being submitted to linux-media |
-| VP9 MV/ref stride (portrait) | [@sky-rk3588](https://github.com/sky-rk3588), tested here | Fixes portrait VP9 corruption (every YouTube Short): the MV/ref luma pitch is taken from the buffer `bytesperline` instead of the bitstream display width, plus a 64-byte `bytesperline` align. Byte-identical vs libvpx on Rock 5B+ (8-bit, landscape and H264 unchanged). Folded into Beryllium as [PR #8](https://github.com/beryllium-org/linux-beryllium/pull/8) |
-| `CONFIG_VSI_IOMMU=y` (config) | this repo | Binds the AV1 VPU's IOMMU (`fdca0000.iommu`) so the VPU (`fdc70000.video-codec`) allocates via IOVA scatter-gather, not CMA. Validated `CmaFree`-flat under sustained AV1 decode. (Collabora ships `vsi-iommu` as `=m`; mainline's own arm64 defconfig enables it as `=m` since 7.2-rc1.) |
-| Beryllium defconfig + max-HW fragment | this repo | `beryllium_rk3588_defconfig` + ftrace/V4L2 tracepoints, HDMI CEC, USB-C DP PHY, UFS, SARADC, SPI-NOR, SAI, camera interface, Rocket NPU, `MODULE_ALLOW_BTF_MISMATCH=y` |
-| Board `sync_state` DTS fix | this repo | Disable nodes that block `sync_state()` on Rock 5B+ |
-| `dw-hdmi-qp` N-coefficients / `dw_dp` `sync_state` (WIP) | this repo | HDMI audio N-table for 497.75 MHz pclk; `dw_dp` no-op `sync_state` callback |
-| ASoC log-noise fixes (2) | this repo | `hdmi-codec` / `soc-utils` stop logging benign `-ENOTCONN` on disconnect |
-
-Earlier kernels carried a separate chewitt VP9/AV1 patch stack and a `media: rkvdec: fix PM runtime teardown ordering in remove` cleanup on top of the old monolithic `rkvdec.c`. The `rockchip-v7.1` base refactored RKVDEC2 into per-variant files. Its `vdpu381_coded_fmts[]` lists **only H.264 + HEVC** — VP9 on VDPU381 was never upstreamed, so it is **not** in the base. The squash onto `rockchip-v7.1` therefore dropped VP9 hardware decode on RK3588 (`/dev/video0` stopped advertising `VP9F`). I restore it downstream: my own VP9 VDPU381 backend (`media: rkvdec: add VP9 VDPU381 decoder support`, based on dvab-sarma) plus the altref/segmap fix for 2K+ decode — re-applied on top of the base (table row below). The historical rc3-era patches (`patches/display/v4-ciocaltea/`, `patches/vpu/`) are kept as reference for rebuilding off mainline 7.0-rc3; the 7.0.y stack is preserved in the [`7.0.y`](https://github.com/beryllium-org/linux-beryllium/tree/7.0.y) branch.
+| NPU | Igor Paunovic, gregordinary, mine | 1 GHz with frequency scaling and thermal limits, several jobs per submission, recovery after a timeout. Same patches as [rk3588-npu](https://github.com/dongioia/rk3588-npu/tree/main/kernel) |
+| VP9 | [@sky-rk3588](https://github.com/sky-rk3588), mine | Correct strides for portrait video, Profile 2 (10-bit), rejection of the 12-bit streams and frame sizes that made the hardware write out of bounds |
+| Video decoder removal | Jonas Karlman, mine | No use after free when the driver is unbound while a file is open |
+| RGA3 | Sven Püschel, mine | Two cores behind one device, plus fixes on the error and unbind paths |
+| AV1 and Hantro | Arun Iyengar, Benjamin Gaignard, Sascha Hauer, Sergei Khomenkov, mine | Checks on malformed AV1 streams, clean failure paths, no crash when an idle block is unbound. Taken from the media tree, plus one fix of mine |
+| HDMI | mine | [4K at 120 Hz](#4k-at-120-hz) |
+| CPU clocks | mine | The `cpu-ring` module |
+| Small fixes | Lucas Tanure, Lukas Splavec, Alex Kazinsky, mine | IOMMU, decoder SRAM mapping, stray interrupts, SD card log noise |
 
 ## Build the kernel
+
+These are the commands for the 7.4 kernel. Run them on Linux, on arm64 or with a cross compiler, and on a case-sensitive filesystem (on a Mac, use a Docker volume). I use GCC 16.1.
+
+```bash
+git clone https://github.com/dongioia/rock5bplus-rkvdec2.git
+mkdir linux-rock5b && cd linux-rock5b && git init -q
+git fetch --depth 1 https://github.com/beryllium-org/linux-beryllium.git 5ae0d0bed72a1b08bc1a53dbbf4daf6693fa0683
+git checkout -b rock5b-7.4 FETCH_HEAD
+git am ../rock5bplus-rkvdec2/patches/7.4/*.patch
+cp ../rock5bplus-rkvdec2/configs/rock5b-7.4.config .config
+export LOCALVERSION=   # keeps a "+" out of the release name
+make ARCH=arm64 olddefconfig
+make ARCH=arm64 -j$(nproc) Image modules rockchip/rk3588-rock-5b-plus.dtb
+```
+
+When cross-compiling, add `CROSS_COMPILE=aarch64-linux-gnu-` to each `make`.
+
+Collect the files for the board:
+
+```bash
+D=$PWD/../kernel-7.4; mkdir -p $D/boot
+make ARCH=arm64 INSTALL_MOD_STRIP="--strip-debug --keep-section=.BTF" INSTALL_MOD_PATH=$D/usr modules_install
+cp arch/arm64/boot/Image arch/arm64/boot/dts/rockchip/rk3588-rock-5b-plus.dtb $D/boot/
+tar -C $D -cf ../kernel-7.4.tar boot usr
+```
+
+Keep the `.BTF` section when you strip the modules. Without it some of them, the Ethernet driver included, do not load and the board comes up without a network. If you change a built-in option, rebuild all the modules too.
+
+Then install the kernel in its own slot and boot it once, so that a power cycle brings back the one you use now. Steps 4 and 5 of the [rk3588-npu kernel guide](https://github.com/dongioia/rk3588-npu/blob/main/docs/guide/kernel-build.md) show how. The release name here is `7.4.0-rock5b`.
+
+<details>
+<summary>Older ways to build: Docker script and PKGBUILD (7.1 and 7.2)</summary>
+
+These notes are for the older kernels. They mention `docker/run.sh`, which is not in this repository.
 
 Two ways to build, depending on where you are. **Path A (cross-build in Docker)** is what this repo automates — fast, reproducible, runs on a Mac or any aarch64 Linux box. **Path B (native on the board)** is for users who just want to rebuild on the Rock 5B+ itself from the packaged PKGBUILD.
 
 Either way the kernel is the same: Collabora `rockchip-v7.1` as the base + the small downstream set from the table above (defconfig, `CONFIG_VSI_IOMMU=y`, the VP9 VDPU381 restore, DTS/ASoC fixes).
 
-### Path A — cross-build in Docker (recommended)
+#### Path A — cross-build in Docker (recommended)
 
 **1. Set up the build container.** The tree must live in a Docker *volume*, never on a macOS host path: HFS+/APFS is case-insensitive and corrupts files like `xt_RATEEST.h` vs `xt_rateest.h`. The helper handles this — it builds an Arch Linux ARM image (`rock5b-dev`) and keeps the kernel checkout in the named volume `linux-beryllium-tree`, mounted at `/work/linux`.
 
@@ -61,7 +93,7 @@ This copies `configs/beryllium-mainline.config` → `.config`, runs `olddefconfi
 
 > **Iterating on one driver?** A module-only change (e.g. the rkvdec VP9 backend) needs neither a full build nor a deploy of the whole kernel — `make drivers/media/platform/rockchip/rkvdec/` rebuilds just `rockchip-vdec.ko`, which you can copy to the board's `/usr/lib/modules/<kver>/.../` and `depmod -a`. vmlinux is untouched, so there's no BTF risk.
 
-### Path B — install a package on the Rock 5B+ (PKGBUILD)
+#### Path B — install a package on the Rock 5B+ (PKGBUILD)
 
 If you don't want to cross-compile, there are two routes. Pick by appetite for risk.
 
@@ -103,7 +135,11 @@ It installs as its own package (own modules directory and mkinitcpio preset), so
 
 This is test firmware, not a release. If it misbehaves, boot the previous kernel from GRUB and tell me what broke.
 
-## Deploy + GRUB fallback (Path A)
+</details>
+
+## Deploy + GRUB fallback (7.1 and 7.2)
+
+The script below takes the archive made by the older Docker build, not the 7.4 one.
 
 `scripts/deploy-kernel-tagged.sh` ships the tarball to the board **without touching the kernel that's currently working** — the single most important property when you're iterating remotely.
 
@@ -159,8 +195,8 @@ Four commits of [Jonas Karlman's RFC series](https://github.com/Kwiboo/linux-roc
 do this: the binding gains a fourth clock name, panthor learns the bus clock and enables it
 before the core clock, `panthor_devfreq_config_clks()` skips `clk_set_rate` while the device
 is runtime suspended (writing an SCMI rate with PD_GPU down raises an SError), and the
-devicetree rewires the node. They are in the `7.2-beryllium` branch and proposed for `7.1` in
-[linux-beryllium#10](https://github.com/beryllium-org/linux-beryllium/pull/10).
+devicetree rewires the node. Beryllium's `7.4` branch already runs the GPU at 1 GHz. For 7.1 and 7.2 they are in the
+`7.2-beryllium` branch and in [linux-beryllium#10](https://github.com/beryllium-org/linux-beryllium/pull/10).
 
 Measured on a Rock 5B+, kernel built from this tree:
 
@@ -209,11 +245,11 @@ right mechanism: the SoC already exposes a supported 1 GHz path, it just was not
 Chromium 150 is now the simple path. The VP9 green artifact on Mali Valhall that plagued earlier versions was **fixed upstream in the ANGLE roll that shipped with Chromium 150** — a chroma UV-plane offset fix, so it was resolution-independent and VP9-specific, not the ">2048px Skia shader" it was long thought to be. The upshot: **stock ArchLinuxARM Chromium 150 plays VP9 / H.264 / HEVC / AV1 in hardware with a clean picture — no custom build, no LibYUV bypass.** This section is the definitive setup.
 
 > **Kernel prerequisite — the caveat that matters.** In-browser HW decode goes through V4L2, so the kernel must expose the codecs:
-> - **VP9** on `/dev/video0` (RKVDEC2 VDPU381) — a downstream restore, *not* in the Collabora base. Check: `v4l2-ctl -d /dev/video0 --list-formats-out` must list `VP9F`.
+> - **VP9** on `/dev/video0` (RKVDEC2 VDPU381): in Beryllium's `7.4` branch, *not* in plain mainline or in Collabora's. Check: `v4l2-ctl -d /dev/video0 --list-formats-out` must list `VP9F`.
 > - **AV1** on `/dev/video4` (Hantro), ideally with `CONFIG_VSI_IOMMU=y` so sustained decode doesn't exhaust CMA. Check for `AV1F`.
 > - H.264 / HEVC come with the Collabora base.
 >
-> On a kernel without `VP9F` / `AV1F` (stock generic mainline), decode silently falls back to software. The kernel comes first — see [Kernel composition](#kernel-composition-linux-71--beryllium-complete).
+> On a kernel without `VP9F` / `AV1F` (stock generic mainline), decode silently falls back to software. The kernel comes first — see [Kernel composition](#kernel-composition-linux-74).
 
 ### 1. Install Chromium 150
 
@@ -255,7 +291,7 @@ With Chromium 150 the in-browser path above just works, so the mpv handoff is no
 
 This pattern works for any stock Chromium / Firefox / Flatpak browser.
 
-> **Kernel prerequisite.** mpv hardware decode goes through the same RKVDEC2 driver path as Chromium, so it needs the VP9 VDPU381 backend in the kernel. On the current `7.1.0-beryllium+` build that backend is the downstream restore described under [Kernel composition](#kernel-composition-linux-71--beryllium-complete) — the Collabora base alone does **not** expose VP9 on VDPU381. Without it (a stock Arch ARM / generic mainline kernel, or the base before the restore) `mpv --hwdec=v4l2request-copy` falls back to software just as Chromium does. Check with `v4l2-ctl -d /dev/video0 --list-formats-out` — it must list `VP9F`. The kernel comes first.
+> **Kernel prerequisite.** mpv hardware decode goes through the same RKVDEC2 driver path as Chromium, so it needs the VP9 VDPU381 backend in the kernel. Beryllium's `7.4` branch and the kernel in this repository have it. Plain mainline and Collabora's branch do not. Without it (a stock Arch ARM / generic mainline kernel) `mpv --hwdec=v4l2request-copy` falls back to software just as Chromium does. Check with `v4l2-ctl -d /dev/video0 --list-formats-out` — it must list `VP9F`. The kernel comes first.
 
 ### Install mpv + a V4L2-aware FFmpeg
 
@@ -369,18 +405,43 @@ Hardware works out of the box. Two knobs:
 
 See [docs/audio-setup.md](docs/audio-setup.md).
 
+## 4K at 120 Hz
+
+Without these patches, sway on my LG C1 could not switch to 3840x2160@120. The kernel log had `FRL LTS:3 timed out` and then `POST_BUF_EMPTY` errors. Everything up to 4K60 worked.
+
+The encoder driver configured the HDMI PHY while it was only checking a mode, and cached the result. sway tests a mode before it sets it, so at the real mode set the driver found nothing to do and kept its old "not FRL" flag. The board's FRL switch stayed off and the display controller's bus clock stayed at 500 MHz instead of 750.
+
+Now the check only checks, and the PHY is set up at the mode set. 3840x2160@120 and 4096x2160@120 lock at 10 Gbps on 4 lanes, also after turning the screen off and on, after a reconnect, and with audio playing. I tested one board and one TV, on the first HDMI port.
+
+Cristian Ciocaltea posted the [first upstream version of the 4K120 support](https://lore.kernel.org/all/20261223-hdmi21-frl-v1-0-ec4c74878c2e@collabora.com/) on 23 December. It still sets up the PHY from the check, and the kernel's automatic review [pointed at the same early return](https://lore.kernel.org/all/sashiko-outbox-286167@kernel.org/).
+
+## CPU clocks
+
+The A76 cores do not run at the 2.4 GHz that Linux reports. Their clock is a ring oscillator whose real speed depends on voltage and on the silicon, and on my board it gives 2.17 GHz. Rockchip's own kernel corrects this by asking its firmware for a shorter ring; the open firmware ignores that request. The `cpu-ring` module does the same from Linux, only at the highest operating point and at the same voltage, and puts the ring back if the measured clock goes above a limit.
+
+```
+modules_load=cpu-ring cpu_ring.stages=1
+```
+
+With one stage less my board runs at 2.26 GHz. Twelve minutes of load on all eight cores gave no errors, at 62 C at most. It is off by default because another chip may not have the same margin. Test yours before you rely on it.
+
 ## NPU
 
-Mainline (kernel 6.18+) ships the [Rocket](https://docs.kernel.org/accel/rocket/) driver. Just enable it:
+The kernel has the [Rocket](https://docs.kernel.org/accel/rocket/) driver, with the patches from [rk3588-npu](https://github.com/dongioia/rk3588-npu). That repository has the inference engine, the weights, the measurements and a guide to reproduce them. In short: Qwen3.5-4B reads 512 tokens and writes 129 in 18.8 s on Linux 7.4, with no vendor driver or library. It does not claim to beat Rockchip's stack.
 
-```
-CONFIG_DRM_ACCEL=y
-CONFIG_DRM_ACCEL_ROCKET=m
-```
-
-Open-source [Mesa Teflon](https://docs.mesa3d.org/drivers/teflon.html) covers basic TFLite quantized CNN inference (single core, limited ops). YOLO/LLM/speech need proprietary [RKNN-Toolkit2](https://github.com/airockchip/rknn-toolkit2) + vendor BSP kernel — not on Beryllium OS. Full comparison: [docs/bredos-wiki-npu-article.md](docs/bredos-wiki-npu-article.md).
+For small vision models use [Mesa Teflon](https://docs.mesa3d.org/teflon.html), which runs quantized TFLite networks on the same driver. Older notes: [docs/npu-setup.md](docs/npu-setup.md).
 
 ## Changelog
+
+### 2026-12-25: Linux 7.4, 4K at 120 Hz, NPU at 1 GHz
+
+- Rebased on Beryllium's `7.4` branch. The patches are in [`patches/7.4`](patches/7.4) and the config in [`configs/rock5b-7.4.config`](configs/rock5b-7.4.config).
+- HDMI: 3840x2160@120 and 4096x2160@120 work.
+- NPU: frequency scaling up to 1 GHz, thermal limits, recovery after a stuck job.
+- CPU: the optional `cpu-ring` module takes the A76 cores from 2.17 to 2.26 GHz.
+- Video: H.264, HEVC, VP8, AV1 and MPEG-2 give the same output as on my previous kernel. VP9 matches libvpx bit for bit on five clips: 8 and 10 bit, landscape and portrait.
+- Video: unbinding an idle decoder no longer crashes the kernel. Unbinding a Hantro block while a program has it open still does.
+- Known problem: the Wi-Fi card fails to join 5 GHz networks with the rtw8852b firmware 0.29.29.19, on every kernel I tried. It is not a 7.4 regression.
 
 ### 2026-07-27 — Rebased on 7.2, GPU at 1 GHz, HDMI RX audio, crypto engine, RGA3
 

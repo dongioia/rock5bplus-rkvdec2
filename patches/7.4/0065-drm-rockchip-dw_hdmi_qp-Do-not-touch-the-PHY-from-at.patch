@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 18:10:27 +0000
+Subject: [PATCH 65/66] drm/rockchip: dw_hdmi_qp: Do not touch the PHY from
+ atomic_check
+
+The encoder atomic_check() switches the mode of the PHY and configures
+it, then caches the TMDS character rate in struct rockchip_hdmi_qp. The
+next check returns early if the rate, the bpc and the bus format match.
+
+A check is not always followed by its commit. Compositors based on
+wlroots first test a mode with DRM_MODE_ATOMIC_TEST_ONLY and then commit
+it. The test sets frl_enabled in a CRTC state that is thrown away. The
+commit starts from a copy of the old state, hits the early return, and
+goes on with the old frl_enabled.
+
+On a ROCK 5B+ with an LG C1, sway switching from 2560x1440@120 (TMDS) to
+3840x2160@120 (FRL), both RGB 8 bpc, failed every time I tried. The
+frl-enable GPIO stayed off, ACLK_VOP stayed at 500 MHz, and the log had
+
+  FRL LTS:3 timed out
+  POST_BUF_EMPTY irq err at vp0
+
+The test also changes the PHY setup under a link that is still running
+or training.
+
+Fill in the CRTC state on every check, only validate the PHY options
+there, and configure the PHY from atomic_mode_set(). That runs once the
+old outputs are off and before the CRTC is enabled, as VOP2 needs the
+PHY PLL for DCLK by then.
+
+With this, the same switch trains at 10 Gbps on 4 lanes and runs at
+120 Hz with none of these errors.
+
+Fixes: ba9c2fe18c17 ("drm/rockchip: dw_hdmi_qp: Switch to phy_configure()")
+---
+ .../gpu/drm/rockchip/dw_hdmi_qp-rockchip.c    | 89 +++++++++++--------
+ 1 file changed, 53 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+index bac291cee9c55..7b424321d5854 100644
+--- a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+@@ -109,7 +109,6 @@ struct rockchip_hdmi_qp {
+ 	int hpd_irq;
+ 	int port_id;
+ 	const struct rockchip_hdmi_qp_ctrl_ops *ctrl_ops;
+-	unsigned long long tmds_char_rate;
+ };
+ 
+ struct rockchip_hdmi_qp_ctrl_ops {
+@@ -236,6 +235,52 @@ dw_hdmi_qp_rockchip_phy_bpc(const struct rockchip_crtc_state *s,
+ 	return conn_state->hdmi.output_bpc;
+ }
+ 
++static enum phy_hdmi_mode
++dw_hdmi_qp_rockchip_get_phy_cfg(const struct rockchip_crtc_state *s,
++				const struct drm_connector_state *conn_state,
++				union phy_configure_opts *phy_cfg)
++{
++	if (s->frl_enabled) {
++		phy_cfg->hdmi.frl.rate_per_lane = conn_state->hdmi.frl_rate_per_lane;
++		phy_cfg->hdmi.frl.lanes = conn_state->hdmi.frl_lanes;
++
++		return PHY_HDMI_MODE_FRL;
++	}
++
++	phy_cfg->hdmi.tmds_char_rate = conn_state->hdmi.tmds_char_rate;
++	phy_cfg->hdmi.bpc = dw_hdmi_qp_rockchip_phy_bpc(s, conn_state);
++
++	return PHY_HDMI_MODE_TMDS;
++}
++
++/*
++ * VOP2 may use the HDMI PHY PLL as its DCLK source, hence the PHY has to be
++ * configured before the CRTC gets enabled.
++ */
++static void
++dw_hdmi_qp_rockchip_encoder_atomic_mode_set(struct drm_encoder *encoder,
++					    struct drm_crtc_state *crtc_state,
++					    struct drm_connector_state *conn_state)
++{
++	struct rockchip_crtc_state *s = to_rockchip_crtc_state(crtc_state);
++	struct rockchip_hdmi_qp *hdmi = to_rockchip_hdmi_qp(encoder);
++	union phy_configure_opts phy_cfg = {};
++	enum phy_hdmi_mode mode;
++	int ret;
++
++	mode = dw_hdmi_qp_rockchip_get_phy_cfg(s, conn_state, &phy_cfg);
++
++	ret = phy_set_mode_ext(hdmi->phy, PHY_MODE_HDMI, mode);
++	if (ret) {
++		dev_err(hdmi->dev, "Failed to switch phy mode: %d\n", ret);
++		return;
++	}
++
++	ret = phy_configure(hdmi->phy, &phy_cfg);
++	if (ret)
++		dev_err(hdmi->dev, "Failed to configure phy: %d\n", ret);
++}
++
+ static int
+ dw_hdmi_qp_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
+ 					 struct drm_crtc_state *crtc_state,
+@@ -246,17 +291,11 @@ dw_hdmi_qp_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
+ 	union phy_configure_opts phy_cfg = {};
+ 	enum phy_hdmi_mode mode;
+ 	int ingest_fmt;
+-	int ret;
+ 
+ 	ingest_fmt = dw_hdmi_qp_rockchip_get_vop_format(encoder, conn_state);
+ 	if (ingest_fmt < 0)
+ 		return ingest_fmt;
+ 
+-	if (hdmi->tmds_char_rate == conn_state->hdmi.tmds_char_rate &&
+-	    s->output_bpc == conn_state->hdmi.output_bpc &&
+-	    s->bus_format == ingest_fmt)
+-		return 0;
+-
+ 	switch (ingest_fmt) {
+ 	case MEDIA_BUS_FMT_RGB888_1X24:
+ 	case MEDIA_BUS_FMT_RGB101010_1X30:
+@@ -276,43 +315,21 @@ dw_hdmi_qp_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (conn_state->hdmi.frl_rate_per_lane) {
+-		s->frl_enabled = true;
+-		mode = PHY_HDMI_MODE_FRL;
+-		phy_cfg.hdmi.frl.rate_per_lane = conn_state->hdmi.frl_rate_per_lane;
+-		phy_cfg.hdmi.frl.lanes = conn_state->hdmi.frl_lanes;
+-	} else {
+-		s->frl_enabled = false;
+-		mode = PHY_HDMI_MODE_TMDS;
+-		phy_cfg.hdmi.tmds_char_rate = conn_state->hdmi.tmds_char_rate;
+-		phy_cfg.hdmi.bpc = dw_hdmi_qp_rockchip_phy_bpc(s, conn_state);
+-	}
+-
+-	ret = phy_set_mode_ext(hdmi->phy, PHY_MODE_HDMI, mode);
+-	if (ret) {
+-		dev_err(hdmi->dev, "Failed to switch phy mode: %d\n", ret);
+-		return ret;
+-	}
+-
+-	ret = phy_configure(hdmi->phy, &phy_cfg);
+-	if (ret) {
+-		dev_err(hdmi->dev, "Failed to configure phy: %d\n", ret);
+-		return ret;
+-	}
+-
+-	hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
+-
++	s->frl_enabled = !!conn_state->hdmi.frl_rate_per_lane;
+ 	s->output_type = DRM_MODE_CONNECTOR_HDMIA;
+ 	s->output_bpc = conn_state->hdmi.output_bpc;
+ 	s->bus_format = ingest_fmt;
+ 
+-	return 0;
++	mode = dw_hdmi_qp_rockchip_get_phy_cfg(s, conn_state, &phy_cfg);
++
++	return phy_validate(hdmi->phy, PHY_MODE_HDMI, mode, &phy_cfg);
+ }
+ 
+ static const struct
+ drm_encoder_helper_funcs dw_hdmi_qp_rockchip_encoder_helper_funcs = {
+-	.atomic_enable	= dw_hdmi_qp_rockchip_encoder_atomic_enable,
+-	.atomic_check	= dw_hdmi_qp_rockchip_encoder_atomic_check,
++	.atomic_check		= dw_hdmi_qp_rockchip_encoder_atomic_check,
++	.atomic_mode_set	= dw_hdmi_qp_rockchip_encoder_atomic_mode_set,
++	.atomic_enable		= dw_hdmi_qp_rockchip_encoder_atomic_enable,
+ };
+ 
+ static int dw_hdmi_qp_rk3588_phy_init(struct dw_hdmi_qp *dw_hdmi, void *data)
