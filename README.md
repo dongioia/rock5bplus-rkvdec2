@@ -413,7 +413,7 @@ The encoder driver configured the HDMI PHY while it was only checking a mode, an
 
 Now the check only checks, and the PHY is set up at the mode set. 3840x2160@120 and 4096x2160@120 lock at 10 Gbps on 4 lanes, also after turning the screen off and on, after a reconnect, and during a short audio test stream. I tested one board and one TV, on the first HDMI port.
 
-Cristian Ciocaltea posted the [first upstream version of the 4K120 support](https://lore.kernel.org/all/20261223-hdmi21-frl-v1-0-ec4c74878c2e@collabora.com/) on 23 December. It still sets up the PHY from the check, and the kernel's automatic review [pointed at the same early return](https://lore.kernel.org/all/sashiko-outbox-286167@kernel.org/).
+Cristian Ciocaltea posted the [first upstream version of the 4K120 support](https://lore.kernel.org/all/20261223-hdmi21-frl-v1-0-ec4c74878c2e@collabora.com/) on 23 December. It still sets up the PHY from the check, and the kernel's automatic review [pointed at the same early return](https://lore.kernel.org/all/sashiko-outbox-286167@kernel.org/). On 26 December I [described the failure and my fix](https://lore.kernel.org/all/20261226080411.59917-1-pavone.lawyer@gmail.com/) in that thread and posted the [small PHY driver patch](https://lore.kernel.org/all/20261226080434.59946-1-pavone.lawyer@gmail.com/) it needs.
 
 ## CPU clocks
 
@@ -580,6 +580,9 @@ The BredOS project transitioned to Beryllium OS during 2026; the upstream tracke
 | 14 | PR | linux-beryllium (Beryllium) | `drm/rockchip: fix 4K at 120 Hz on HDMI` for 7.4 (merged 25 December 2026) | [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) |
 | 15 | PR | linux-beryllium (Beryllium) | Thirteen media, IOMMU, MMC and build fixes for 7.4, eleven of them already in mainline (merged 25 December 2026) | [#15](https://github.com/beryllium-org/linux-beryllium/pull/15) |
 | 16 | PR | linux-beryllium (Beryllium) | `media: rkvdec: add 10-bit VP9 on VDPU381` for 7.4, five patches, two of them by Igor Paunovic (open) | [#16](https://github.com/beryllium-org/linux-beryllium/pull/16) |
+| 17 | Patch | LKML (linux-phy) | `phy: rockchip: samsung-hdptx: Validate against the requested HDMI mode` (posted 26 December 2026) | [lore.kernel.org thread](https://lore.kernel.org/all/20261226080434.59946-1-pavone.lawyer@gmail.com/) |
+| 18 | Review | LKML (dri-devel) | HDMI 2.1 FRL series: why 4K at 120 Hz did not start on my board, and a comparison missing from the connector check | [16/27](https://lore.kernel.org/all/20261226080411.59917-1-pavone.lawyer@gmail.com/), [06/27](https://lore.kernel.org/all/20261226080445.59967-1-pavone.lawyer@gmail.com/) |
+| 19 | Review | LKML (linux-media) | Four problems in the VP9 VDPU381 patch, and a board freeze when RGA is unbound while streaming | [VP9 3/4](https://lore.kernel.org/all/20261226080458.59986-1-pavone.lawyer@gmail.com/), [RGA 14/17](https://lore.kernel.org/all/20261226080509.60007-1-pavone.lawyer@gmail.com/) |
 
 ## Credits
 
