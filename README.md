@@ -2,7 +2,7 @@
 
 Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hardware video decode, HDMI up to 4K at 120 Hz, HDMI audio, a 1 GHz GPU, and an RK3588-aware Chromium build.
 
-> **Status (25 December 2026)**: Linux **7.4** on the Rock 5B+, built on [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4), which carries Collabora's `rockchip-v7.4` work, plus the commits listed [below](#kernel-composition-linux-74). GPU and NPU run at 1000 MHz. The Cortex-A76 cores reach 2.26 GHz instead of 2.17 at the same voltage. The NPU now runs a 4-billion-parameter language model with open drivers only: see [rk3588-npu](https://github.com/dongioia/rk3588-npu). The 7.2 and 7.1 notes stay below where they still apply.
+> **Status (26 December 2026)**: Linux **7.4** on the Rock 5B+, built on [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4), which carries Collabora's `rockchip-v7.4` work, plus the commits listed [below](#kernel-composition-linux-74). GPU and NPU run at 1000 MHz. The Cortex-A76 cores reach 2.26 GHz instead of 2.17 at the same voltage. The NPU now runs a 4-billion-parameter language model with open drivers only: see [rk3588-npu](https://github.com/dongioia/rk3588-npu). The 7.2 and 7.1 notes stay below where they still apply.
 
 ## What works
 
@@ -159,15 +159,54 @@ After you've validated the new kernel, make it the permanent default: point `GRU
 
 ### Kernel command line
 
-The board boots with these parameters (`GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`); after editing, regenerate with `sudo grub-mkconfig -o /boot/grub/grub.cfg`:
+My 7.4 entry in GRUB passes these parameters, after `root=` and `rootflags=`:
 
 ```
-console=ttyS2,1500000n8 console=tty1 console=both rootwait rw init=/sbin/init video=HDMI-A-1:2560x1440@120 cma=512M
+rootwait console=ttyS2,1500000n8 console=tty1 video=HDMI-A-1:2560x1440@120 cma=512M panic=10 cpuidle.governor=teo modules_load=cpu-ring cpu_ring.stages=1 rock5b.profile=performance
 ```
 
-- **`video=HDMI-A-1:2560x1440@120`** — pin the output to the display's native mode. Without it, mode negotiation on the dw-hdmi-qp + FRL stack can settle on the wrong timing (e.g. 1440p@120 dropping to 60, or "Failed to read FRL config"). Set it to your own panel's real resolution/refresh.
-- **`cma=512M`** — the Contiguous Memory Allocator pool. It started as the fix for AV1 CMA exhaustion: the Hantro AV1 VPU allocated decode buffers from CMA and drained the pool under sustained decode, freezing the board. With `CONFIG_VSI_IOMMU=y` the AV1 VPU now allocates through its IOMMU (IOVA scatter-gather, not CMA), so `CmaFree` stays flat and this is no longer required for AV1 — it's kept as headroom for the other CMA users (rkvdec H.264/HEVC capture buffers, the display framebuffer). This kernel's compiled default is 160 MB (`CONFIG_CMA_SIZE_MBYTES=160`); `cma=512M` just raises it. Drop the override, or set `cma=256M`, to reclaim RAM.
-- **`console=ttyS2,1500000n8 console=tty1 console=both`** — serial debug console on the 1.5 Mbaud UART plus the HDMI tty. Pair this with the one-shot GRUB fallback above: if a kernel doesn't come up, the serial log tells you why and the next power-cycle boots the previous one.
+- **`console=ttyS2,1500000n8 console=tty1`**: kernel messages on the 1.5 Mbaud serial port and on the HDMI console. The `console=both` you may find in older entries does nothing, no console has that name.
+- **`video=HDMI-A-1:2560x1440@120`**: the mode of the text console. Set it to your own panel.
+- **`cma=512M`**: contiguous memory. AV1 no longer needs it (`CONFIG_VSI_IOMMU=y`), I keep it as headroom.
+- **`panic=10`**: restart ten seconds after a panic instead of waiting for someone to pull the plug.
+- **`cpuidle.governor=teo`**: the idle governor. With the deep sleep state off, as in the profile below, it makes little difference.
+- **`modules_load=cpu-ring cpu_ring.stages=1`**: the A76 cores at 2.26 GHz, see [CPU clocks](#cpu-clocks). Leave both out until you have tested your chip.
+- **`rock5b.profile=performance`**: not a kernel parameter. It is the switch for the service below, so that each GRUB entry carries its own profile.
+
+GRUB on this board cannot write to btrfs, and its `fallback` variable only accepts entry numbers. My default entry therefore checks each file, and loads the previous kernel itself if one of them does not load. This does not help after a panic: there the old entry has to be picked from the menu.
+
+### Performance profile
+
+[`configs/rock5b-performance.service`](configs/rock5b-performance.service) runs [`configs/rock5b-performance.sh`](configs/rock5b-performance.sh) at boot. It sets the CPU governor to `performance`, keeps the cores out of the deep sleep state, and holds the GPU at 1000 MHz.
+
+```bash
+sudo install -D -m 755 configs/rock5b-performance.sh /usr/local/libexec/rock5b-performance
+sudo install -m 644 configs/rock5b-performance.service /etc/systemd/system/
+sudo systemctl enable rock5b-performance.service
+```
+
+If another service sets the CPU governor, stop it from running with this profile. Measured on 26 December on Linux 7.4, same board and same boot unless noted:
+
+| | Default settings | With the profile |
+|---|---|---|
+| a short job after 8 ms of sleep | 4.1 ms (`schedutil`) | 2.0 ms |
+| time to wake a sleeping core | 160 to 190 us | 54 us |
+| vkmark, headless, two scenes | 5414 and 5498 | 5555 and 5542 |
+| idle temperature | 46.8 C; 48.1 C later the same morning | 48.1 C |
+
+What did not matter: transparent huge pages `always` instead of `madvise` (same token rate) and the PCIe `performance` policy (same ping). I left `mitigations` alone, the board is on a network.
+
+Two more settings are for this image and its microSD card. The btrfs mounts use `noatime`, so reading files does not cause access-time writes. And `pacman-init.service` rebuilt the package keyring at every boot, 25 seconds during which `sshd` waited. A drop-in now skips it when the keyring exists:
+
+```ini
+# /etc/systemd/system/pacman-init.service.d/10-once.conf
+[Unit]
+ConditionPathExists=!/etc/pacman.d/gnupg/trustdb.gpg
+```
+
+Start-up went from 36.6 to 9.8 seconds, as `systemd-analyze` counts it.
+
+The clock chip needed help too. This kernel is built without `CONFIG_RTC_SYSTOHC`, so nothing ever wrote the time to it: the board came up in January and jumped to the right date when the network time arrived, which spoils any measurement running at that moment. [`configs/rock5b-rtc.service`](configs/rock5b-rtc.service) writes it at shutdown. I have not checked whether the chip keeps the time without power.
 
 ## Reboot
 
@@ -214,7 +253,7 @@ a run from a different session and a different Mesa, which overstated the gain.
 | temperature | — | 58 C, no throttling |
 | GPU voltage | — | 850 mV, the stock OPP value |
 
-**Use `simple_ondemand`, not `performance`.** Panthor's devfreq is event driven with an empty
+**On 7.2 use `simple_ondemand`, not `performance`.** (On 7.4 `performance` works if the GPU is kept active first, as the [performance profile](#performance-profile) does.) Panthor's devfreq is event driven with an empty
 `polling_interval`, so `performance` never re-evaluates the target and the clock sits at
 whatever resume left it, which is the 200 MHz SCMI minimum. Measuring with `performance` is
 how you convince yourself the SCMI wiring made things three times slower.
@@ -432,6 +471,11 @@ The kernel has the [Rocket](https://docs.kernel.org/accel/rocket/) driver, with 
 For small vision models use [Mesa Teflon](https://docs.mesa3d.org/teflon.html), which runs quantized TFLite networks on the same driver. Older notes: [docs/npu-setup.md](docs/npu-setup.md).
 
 ## Changelog
+
+### 2026-12-26: Linux 7.4 is the default on my board
+
+- New kernel parameters and a [performance profile](#performance-profile), with the measurements behind them.
+- The board starts in 9.8 seconds instead of 36.6, with the right date.
 
 ### 2026-12-25: Linux 7.4, 4K at 120 Hz, NPU at 1 GHz
 

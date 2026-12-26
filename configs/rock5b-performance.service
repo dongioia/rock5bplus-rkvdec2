@@ -1,0 +1,13 @@
+[Unit]
+Description=ROCK 5B+ performance profile (CPU and GPU at the highest clock)
+ConditionKernelCommandLine=rock5b.profile=performance
+After=cpupower.service systemd-modules-load.service systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/rock5b-performance
+RemainAfterExit=yes
+TimeoutStartSec=35
+
+[Install]
+WantedBy=multi-user.target
