@@ -192,7 +192,7 @@ If another service sets the CPU governor, stop it from running with this profile
 | a short job after 8 ms of sleep | 4.1 ms (`schedutil`) | 2.0 ms |
 | time to wake a sleeping core | 160 to 190 us | 54 us |
 | vkmark, headless, two scenes | 5414 and 5498 | 5555 and 5542 |
-| idle temperature | 46.8 C; 48.1 C later the same morning | 48.1 C |
+| idle temperature | 46.8 C | 48.1 C, and the same minutes before with deep sleep allowed and the GPU on demand |
 
 What did not matter: transparent huge pages `always` instead of `madvise` (same token rate) and the PCIe `performance` policy (same ping). I left `mitigations` alone, the board is on a network.
 
