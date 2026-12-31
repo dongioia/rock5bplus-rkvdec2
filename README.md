@@ -19,7 +19,7 @@ Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hard
 
 ## Kernel composition (Linux 7.4)
 
-The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, H.264/HEVC/VP9/AV1 decoding and `CONFIG_VSI_IOMMU=y`. On top of it, at commit `5ae0d0bed72a`, I carry 66 commits, in [`patches/7.4`](patches/7.4). Sixteen of them have been in Beryllium's branch since 25 December, through [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) and [#15](https://github.com/beryllium-org/linux-beryllium/pull/15):
+The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, and H.264/HEVC/VP9/AV1 decoding. My [config](configs/rock5b-7.4.config) also sets `CONFIG_VSI_IOMMU=y`, the IOMMU of the AV1 decoder, which the configuration of Beryllium's `linux 7.4.0-8` package leaves off. On top of the branch, at commit `5ae0d0bed72a`, I carry 66 commits, in [`patches/7.4`](patches/7.4). Sixteen of them have been in Beryllium's branch since 25 December, through [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) and [#15](https://github.com/beryllium-org/linux-beryllium/pull/15):
 
 | Group | Origin | Purpose |
 |---|---|---|
