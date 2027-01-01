@@ -1,6 +1,16 @@
 # Board setup and performance
 
-Kernel parameters, the performance profile and the CPU clock module, with the measurements behind them. Back to the [README](../README.md).
+Boot firmware, kernel parameters, the performance profile and the CPU clock module, with the measurements behind them. Back to the [README](../README.md).
+
+## Boot firmware
+
+The board boots from a microSD card with Beryllium's [EDK2 v1.1.0.4](https://github.com/beryllium-org/edk2-rk3588/releases/tag/v1.1.0.4), written on 1 January 2027. It replaced BredOS v1.1.1 of January 2026, which is the older of the two despite the higher number. The reason to move was its newer TF-A, which has the firmware fix for CVE-2025-10263 on the Cortex-A76 cores.
+
+I kept the memory initialisation of the old image (v1.18). The new image comes with v1.24, and [another RK3588 board with LPDDR5](https://github.com/edk2-porting/edk2-rk3588/issues/308) reads memory about 30% slower with it. I have not tried v1.24 here. That code sits in sectors 64 to 2047 of the card, together with a first-stage loader that is identical in both images, so I wrote the new image from sector 2048 on and left those sectors alone.
+
+The firmware starts at sector 64, before the first partition. To back it up, copy the first 9 MiB of the card; a copy of partition 1 is not enough. Have a card reader and another computer at hand before you write anything.
+
+The new firmware reports the clocks it measures, not the nominal ones: about 1.06 GHz for the GPU at its 1 GHz setting and 2.27 GHz for the A76 cores. The real speed has not changed. Any script that compares a clock with an exact number needs a tolerance, and the NPU needs patch 0021 of [the 7.4 series](../patches/7.4) to go above 200 MHz.
 
 ## Kernel command line
 
@@ -22,7 +32,7 @@ GRUB on this board cannot write to btrfs, and its `fallback` variable only accep
 
 ## Performance profile
 
-[`configs/rock5b-performance.service`](../configs/rock5b-performance.service) runs [`configs/rock5b-performance.sh`](../configs/rock5b-performance.sh) at boot. It sets the CPU governor to `performance`, keeps the cores out of the deep sleep state, and holds the GPU at 1000 MHz.
+[`configs/rock5b-performance.service`](../configs/rock5b-performance.service) runs [`configs/rock5b-performance.sh`](../configs/rock5b-performance.sh) at boot. It sets the CPU governor to `performance`, keeps the cores out of the deep sleep state, and holds the GPU at its highest clock, 1000 MHz nominal.
 
 ```bash
 sudo install -D -m 755 configs/rock5b-performance.sh /usr/local/libexec/rock5b-performance

@@ -21,5 +21,7 @@ for ((i=0; i<50; i++)); do [[ -e $gpu/governor ]] && break; sleep .2; done
 echo on > "$gpu/device/power/control"
 for ((i=0; i<20; i++)); do [[ $(<"$gpu/device/power/runtime_status") == active ]] && break; sleep .1; done
 echo performance > "$gpu/governor"
-for ((i=0; i<20; i++)); do [[ $(<"$gpu/cur_freq") == $(<"$gpu/max_freq") ]] && break; sleep .1; done
-[[ $(<"$gpu/cur_freq") == $(<"$gpu/max_freq") ]]
+# Firmware with TF-A 2.15 reports the measured clock (about 1060 MHz for 1000), older firmware the nominal one.
+at_max() { (( $(<"$gpu/cur_freq") >= $(<"$gpu/max_freq") / 100 * 95 )); }
+for ((i=0; i<20; i++)); do at_max && break; sleep .1; done
+at_max
