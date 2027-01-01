@@ -8,6 +8,8 @@ The full changelog. Old entries describe the state at their date. The [README](.
 - Checked on the board against my previous kernel, with the same results: HDMI modes up to 4096x2160@120, reconnects, opening HDMI audio, every decoder, and GPU, CPU and NPU speed. The language model on the NPU gives the same text on nine prompts.
 - The kernel now keeps the clock chip on time.
 - Hardware video checked again with [stock Chromium 159](browser-video.md#what-works-in-chromium): 10-bit AV1 no longer starts.
+- It is the default kernel on my board since the same day.
+- Sent to Beryllium as [#17](https://github.com/beryllium-org/linux-beryllium/pull/17): HDMI on the ROCK 5B and 5B+ with `CONFIG_ROCKCHIP_DW_DP` on, 8K and portrait 4K VP9, and two RKVDEC fixes. The one for buffers left queued after a refused start is not in my 21 patches yet.
 - The README was split into topic files.
 - Until 31 December I carried 66 commits. The ones now missing are in Beryllium's branch, except a few that playback does not use: mainly the second RGA3 core and the fixes for unbinding the RKVDEC decoder while a program has it open. They are still in the [history of this repository](https://github.com/dongioia/rock5bplus-rkvdec2/tree/9c1934af/patches/7.4).
 

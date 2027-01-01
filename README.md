@@ -2,7 +2,7 @@
 
 Patches, configs and notes that turn a ROCK 5B+ (RK3588) into a living-room computer on mainline Linux: hardware video decoding, HDMI up to 4K at 120 Hz, a 1 GHz GPU and an NPU with open drivers.
 
-**Current state, 1 January 2027:** Linux 7.4, from [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4) plus 21 patches. I tested this build on my board, with an LG C1 on the first HDMI port.
+**Current state, 1 January 2027:** Linux 7.4, from [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4) plus 21 patches. It is the default kernel on my board, tested with an LG C1 on the first HDMI port.
 
 ## What works
 
@@ -36,7 +36,7 @@ My [config](configs/rock5b-7.4.config) is the one of Beryllium's `linux 7.4.0-8`
 
 | Option | Why |
 |---|---|
-| `CONFIG_ROCKCHIP_DW_DP` off | With it on, neither HDMI port comes up on this board ([report](https://github.com/beryllium-org/linux-beryllium/issues/13#issuecomment-8278786581)) |
+| `CONFIG_ROCKCHIP_DW_DP` off | With it on, neither HDMI port comes up on this board ([report](https://github.com/beryllium-org/linux-beryllium/issues/13#issuecomment-8278786581)). I sent Beryllium a [board file fix](https://github.com/beryllium-org/linux-beryllium/pull/17) that lets it stay on |
 | `CONFIG_VSI_IOMMU=y` | AV1 decoding without large contiguous buffers |
 | `CONFIG_RTC_SYSTOHC=y` | The kernel keeps the clock chip on time |
 | `CONFIG_ROCKCHIP_CPU_RING=m` | The `cpu-ring` module |
@@ -80,7 +80,7 @@ Keep the `.BTF` section when you strip the modules. Without it some of them, the
 
 ## Changelog
 
-- **2027-01-01**: moved to Beryllium's current branch, 21 patches instead of 66. Hardware video checked again with Chromium 159. [Patches](patches/7.4), [config](configs/rock5b-7.4.config), [video](docs/browser-video.md).
+- **2027-01-01**: moved to Beryllium's current branch, 21 patches instead of 66. Hardware video checked again with Chromium 159. HDMI and VP9 fixes [sent to Beryllium](https://github.com/beryllium-org/linux-beryllium/pull/17). [Patches](patches/7.4), [config](configs/rock5b-7.4.config), [video](docs/browser-video.md).
 - **2026-12-26**: kernel parameters, performance profile, start-up in 9.8 s instead of 36.6. [Board setup](docs/setup-and-performance.md).
 - **2026-12-25**: Linux 7.4, 4K at 120 Hz, NPU at 1 GHz, `cpu-ring`. [HDMI](docs/hdmi-4k120.md).
 - **2026-07-27**: Linux 7.2, GPU at 1 GHz. [GPU](docs/gpu-1ghz.md).
