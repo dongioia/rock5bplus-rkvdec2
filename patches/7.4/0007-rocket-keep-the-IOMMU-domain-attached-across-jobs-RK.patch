@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gregordinary <33880035+gregordinary@users.noreply.github.com>
+Date: Tue, 30 Jun 2026 12:00:00 +0000
+Subject: [PATCH] rocket: keep the IOMMU domain attached across jobs (RK3588
+ dispatch-floor A/B)
+
+Backport of "[RFC PATCH v4 5/9] accel: rocket: Keep the IOMMU domain attached
+across jobs" (Midgy BALON, linux-rockchip 2026-06-13) onto our in-tree
+rocket-mainline-v7.1 (clk+volt) source.
+
+Stock rocket attaches the per-context IOMMU domain in rocket_job_run() and
+detaches it again on every completion and reset. Each attach/detach toggles the
+rk_iommu stall/reset/paging handshake -- per drm_sched job. On RK3568 that
+handshake times out on the idle NPU MMU (the upstream bug); on RK3588 it
+completes but still costs handshake latency on every submitted job. We are
+submit-overhead-bound on the detection path, so this is a dispatch-floor lever.
+
+Track the attached domain in the core, swap it only when a job from a different
+context runs, hold a kref so it outlives the job that attached it, and detach at
+core teardown / after reset (the reset wipes the page-table base).
+
+NOTE vs upstream: our rocket_reset() detaches inside the job_lock scoped_guard
+(before rocket_core_reset()) rather than after it; the keep-attached drop is
+applied in place there. Functionally equivalent for the bookkeeping (clears
+attached_domain so the next job re-attaches and reprograms the page-table base).
+
+Apply from your kernel source tree root:  patch -p1 < this.patch
+
+Review hardening (K1): document the drm_sched serialization that makes the
+lockless attached_domain swap in rocket_job_run() safe; pass the real attached
+domain (not NULL) to iommu_detach_group() at every detach site; and state the
+"attached_domain holds one kref iff non-NULL" invariant at the struct field.
+
+Signed-off-by: gregordinary <33880035+gregordinary@users.noreply.github.com>
+
+[Ported to v7.4 by Francesco Saverio Pavone: Map the retained domain to the kref-managed rocket_vm (IOMMU domain, drm_mm, mutex) without changing BO/job ownership. Retain 7.4 error unwind and IRQ locking; the scheduler and reset work are drained before teardown drops the retained VM. Midgy Balon RFC v4 5/9, gregordinary backport 083.]
+
+---
+ drivers/accel/rocket/rocket_core.c | 15 +++++++++++++++
+ drivers/accel/rocket/rocket_core.h |  5 +++++
+ drivers/accel/rocket/rocket_job.c  | 21 ++++++++++++++++-----
+ 3 files changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_core.c b/drivers/accel/rocket/rocket_core.c
+index a2de92207d5e6..fdbc66bf8ab98 100644
+--- a/drivers/accel/rocket/rocket_core.c
++++ b/drivers/accel/rocket/rocket_core.c
+@@ -13,6 +13,7 @@
+ 
+ #include "rocket_core.h"
+ #include "rocket_device.h"
++#include "rocket_drv.h"
+ #include "rocket_job.h"
+ 
+ int rocket_core_init(struct rocket_core *core)
+@@ -108,12 +109,26 @@ int rocket_core_init(struct rocket_core *core)
+ 	return 0;
+ }
+ 
++/* Caller owns the scheduler run/reset path, or has shut it down. */
++void rocket_core_detach_vm(struct rocket_core *core)
++{
++	struct rocket_vm *vm = core->attached_vm;
++
++	if (!vm)
++		return;
++
++	iommu_detach_group(vm->domain, core->iommu_group);
++	core->attached_vm = NULL;
++	rocket_vm_put(vm);
++}
++
+ void rocket_core_fini(struct rocket_core *core)
+ {
+ 	/* IRQ and timeout handlers use both runtime PM and the IOMMU. */
+ 	rocket_job_fini(core);
+ 	pm_runtime_dont_use_autosuspend(core->dev);
+ 	pm_runtime_disable(core->dev);
++	rocket_core_detach_vm(core);
+ 	iommu_group_put(core->iommu_group);
+ 	core->iommu_group = NULL;
+ }
+diff --git a/drivers/accel/rocket/rocket_core.h b/drivers/accel/rocket/rocket_core.h
+index 5aa1f52006c03..c4a3ddee3f47d 100644
+--- a/drivers/accel/rocket/rocket_core.h
++++ b/drivers/accel/rocket/rocket_core.h
+@@ -36,6 +36,8 @@ enum rocket_clk {
+ 	ROCKET_CLK_MAX,
+ };
+ 
++struct rocket_vm;
++
+ struct rocket_core {
+ 	struct device *dev;
+ 	struct rocket_device *rdev;
+@@ -54,6 +56,8 @@ struct rocket_core {
+ 	struct reset_control_bulk_data resets[2];
+ 
+ 	struct iommu_group *iommu_group;
++	/* Holds one VM reference while the group's paging domain is attached. */
++	struct rocket_vm *attached_vm;
+ 
+ 	struct mutex job_lock;
+ 	struct rocket_job *in_flight_job;
+@@ -83,6 +87,7 @@ struct rocket_core {
+ 
+ int rocket_core_init(struct rocket_core *core);
+ void rocket_core_fini(struct rocket_core *core);
++void rocket_core_detach_vm(struct rocket_core *core);
+ void rocket_core_reset(struct rocket_core *core);
+ 
+ #endif
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index a213e0463d39d..271785d521dea 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -11,6 +11,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/overflow.h>
+ #include <linux/iommu.h>
++#include <linux/kref.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/wait_bit.h>
+@@ -359,9 +360,20 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
+ 	if (ret < 0)
+ 		goto err_put_fences;
+ 
+-	ret = iommu_attach_group(job->vm->domain, core->iommu_group);
+-	if (ret < 0)
+-		goto err_put_pm;
++	/*
++	 * Keep the VM attached across jobs from the same address space. The
++	 * scheduler serializes run_job against reset; IRQ completion never
++	 * changes attached_vm. Core fini drains scheduler and reset work first.
++	 */
++	if (core->attached_vm != job->vm) {
++		rocket_core_detach_vm(core);
++		ret = iommu_attach_group(job->vm->domain, core->iommu_group);
++		if (ret < 0)
++			goto err_put_pm;
++
++		kref_get(&job->vm->kref);
++		core->attached_vm = job->vm;
++	}
+ 
+ 	scoped_guard(mutex, &core->job_lock) {
+ 		core->in_flight_job = job;
+@@ -399,7 +411,6 @@ static void rocket_job_handle_irq(struct rocket_core *core)
+ 				return;
+ 			}
+ 
+-			iommu_detach_group(NULL, core->iommu_group);
+ 			dma_fence_signal(core->in_flight_job->done_fence);
+ 			pm_runtime_put_autosuspend(core->dev);
+ 			core->in_flight_job = NULL;
+@@ -436,7 +447,7 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
+ 		put_job_ref = core->in_flight_job;
+ 		rocket_devfreq_record_idle(core);
+ 
+-		iommu_detach_group(NULL, core->iommu_group);
++		rocket_core_detach_vm(core);
+ 
+ 		core->in_flight_job = NULL;
+ 	}

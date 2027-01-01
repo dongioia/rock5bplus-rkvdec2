@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 10:44:30 +0000
+Subject: [PATCH] soc: rockchip: shorten the CPU rings on slower RK3588 chips
+
+The RK3588 CPU clocks come from ring oscillators whose real frequency
+follows the voltage and the speed grade of the chip. On my ROCK 5B+ the
+Cortex-A76 cores run at 2.18 GHz when 2.4 GHz is requested at 1.0 V.
+
+Rockchip's kernel measures the grade at boot and, for grades 0 to 3,
+asks its TF-A for shorter rings at the same voltage. The open TF-A used by
+the EDK2 firmware ignores that request. Add a module that shortens the
+rings of the Cortex-A76 clusters at the highest operating point, and give
+it access to the two register blocks.
+
+It reads the real frequency back and restores the ring when that is above
+max_mhz. It does not measure the grade and does nothing unless it is
+loaded with stages=1.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ arch/arm64/boot/dts/rockchip/rk3588-base.dtsi |  10 +
+ drivers/soc/rockchip/Kconfig                  |  11 ++
+ drivers/soc/rockchip/Makefile                 |   1 +
+ drivers/soc/rockchip/cpu-ring.c               | 186 ++++++++++++++++++
+ 4 files changed, 208 insertions(+)
+ create mode 100644 drivers/soc/rockchip/cpu-ring.c
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi b/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+index f98aad939ceb9..584a56f1bcb1f 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+@@ -594,6 +594,16 @@ mipidcphy1_grf: syscon@fd5ec000 {
+ 		reg = <0x0 0xfd5ec000 0x0 0x4000>;
+ 	};
+ 
++	bigcore0_grf: syscon@fd590000 {
++		compatible = "rockchip,rk3588-bigcore0-grf", "syscon";
++		reg = <0x0 0xfd590000 0x0 0x100>;
++	};
++
++	bigcore1_grf: syscon@fd592000 {
++		compatible = "rockchip,rk3588-bigcore1-grf", "syscon";
++		reg = <0x0 0xfd592000 0x0 0x100>;
++	};
++
+ 	vop_grf: syscon@fd5a4000 {
+ 		compatible = "rockchip,rk3588-vop-grf", "syscon";
+ 		reg = <0x0 0xfd5a4000 0x0 0x2000>;
+diff --git a/drivers/soc/rockchip/Kconfig b/drivers/soc/rockchip/Kconfig
+index 785f60c6f3ad1..28b1ce7e791df 100644
+--- a/drivers/soc/rockchip/Kconfig
++++ b/drivers/soc/rockchip/Kconfig
+@@ -30,4 +30,15 @@ config ROCKCHIP_DTPM
+ 	  on this platform. That will create all the power capping capable
+ 	  devices.
+ 
++config ROCKCHIP_CPU_RING
++	tristate "Rockchip RK3588 shorter CPU ring oscillators"
++	depends on ARM64 && CPU_FREQ
++	depends on MFD_SYSCON
++	depends on m
++	help
++	  Lets a slower RK3588 chip run its Cortex-A76 cores closer to the
++	  nominal frequency, at the same voltage, the way Rockchip does for
++	  speed grades 0 to 3 with its own TF-A. The module does nothing
++	  unless it is loaded with stages=1.
++
+ endif
+diff --git a/drivers/soc/rockchip/Makefile b/drivers/soc/rockchip/Makefile
+index 23d414433c8c5..0328b153b8dd3 100644
+--- a/drivers/soc/rockchip/Makefile
++++ b/drivers/soc/rockchip/Makefile
+@@ -5,3 +5,4 @@
+ obj-$(CONFIG_ROCKCHIP_GRF) += grf.o
+ obj-$(CONFIG_ROCKCHIP_IODOMAIN) += io-domain.o
+ obj-$(CONFIG_ROCKCHIP_DTPM) += dtpm.o
++obj-$(CONFIG_ROCKCHIP_CPU_RING) += cpu-ring.o
+diff --git a/drivers/soc/rockchip/cpu-ring.c b/drivers/soc/rockchip/cpu-ring.c
+new file mode 100644
+index 0000000000000..10c4b3e41d1c4
+--- /dev/null
++++ b/drivers/soc/rockchip/cpu-ring.c
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Shorter CPU ring oscillators for slower RK3588 chips
++ *
++ * The RK3588 CPU clocks come from ring oscillators next to the cores. TF-A
++ * picks a ring length for each requested rate, and the real frequency then
++ * follows the voltage and the speed grade of the chip. A slow chip asked for
++ * 2.4 GHz at 1.0 V can run near 2.18 GHz.
++ *
++ * Rockchip's kernel measures the grade at boot and, for grades 0 to 3, asks
++ * its own TF-A for shorter rings at the same voltage. The open TF-A has no
++ * such request, so this module shortens the rings of the two Cortex-A76
++ * clusters itself, and only while the highest operating point is in use. It
++ * reads the resulting frequency from the hardware counter and goes back to the
++ * length chosen by TF-A if the counter is above max_mhz.
++ *
++ * It does nothing unless it is loaded with stages=1. It does not measure the
++ * grade: that is left to whoever loads it.
++ */
++
++#define pr_fmt(fmt) "rk3588-cpu-ring: " fmt
++
++#include <linux/bitfield.h>
++#include <linux/cpufreq.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++
++#define PVTPLL_CON0_H		0x04
++#define PVTPLL_LENGTH		GENMASK(5, 0)
++#define PVTPLL_LENGTH_WE	(PVTPLL_LENGTH << 16)
++#define PVTPLL_STATUS		0x18
++#define PVTPLL_MHZ		GENMASK(13, 0)
++
++static unsigned int stages;
++module_param(stages, uint, 0444);
++MODULE_PARM_DESC(stages, "Ring stages to remove at the highest rate, 0 or 1 (default: 0)");
++
++static unsigned int max_mhz = 2304;
++module_param(max_mhz, uint, 0444);
++MODULE_PARM_DESC(max_mhz, "Highest real frequency to accept, in MHz (default: 2304)");
++
++struct cpu_ring {
++	const char *grf;
++	unsigned int cpu;
++	struct regmap *map;
++	unsigned int length;	/* chosen by TF-A and shortened here */
++	bool refused;
++};
++
++static struct cpu_ring rings[] = {
++	{ .grf = "rockchip,rk3588-bigcore0-grf", .cpu = 4 },
++	{ .grf = "rockchip,rk3588-bigcore1-grf", .cpu = 6 },
++};
++
++static DEFINE_MUTEX(ring_lock);
++
++static void cpu_ring_write(struct cpu_ring *ring, unsigned int length)
++{
++	/* The upper half of the register is a write mask. */
++	regmap_write(ring->map, PVTPLL_CON0_H, PVTPLL_LENGTH_WE | length);
++}
++
++static unsigned int cpu_ring_mhz(struct cpu_ring *ring)
++{
++	unsigned int val = 0;
++
++	/* The counter is a moving average that settles in about 1 ms. */
++	usleep_range(2000, 2500);
++	regmap_read(ring->map, PVTPLL_STATUS, &val);
++
++	return FIELD_GET(PVTPLL_MHZ, val);
++}
++
++static void cpu_ring_shorten(struct cpu_ring *ring)
++{
++	unsigned int length, mhz;
++
++	if (ring->refused || regmap_read(ring->map, PVTPLL_CON0_H, &length))
++		return;
++
++	length &= PVTPLL_LENGTH;
++	if (length <= stages || length + stages == ring->length)
++		return;
++
++	cpu_ring_write(ring, length - stages);
++	if (length == ring->length)
++		return;
++
++	/* First time at this length: check the real frequency. */
++	mhz = cpu_ring_mhz(ring);
++	if (mhz > max_mhz) {
++		cpu_ring_write(ring, length);
++		ring->refused = true;
++		pr_warn("cpu%u: %u MHz is above %u MHz, ring left at %u stages\n",
++			ring->cpu, mhz, max_mhz, length);
++		return;
++	}
++	ring->length = length;
++	pr_info("cpu%u: ring %u -> %u stages, %u MHz\n",
++		ring->cpu, length, length - stages, mhz);
++}
++
++/* TF-A writes the length again on every rate change, so follow each one. */
++static int cpu_ring_notify(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct cpufreq_freqs *freqs = data;
++	unsigned int i;
++
++	if (event != CPUFREQ_POSTCHANGE || freqs->new != freqs->policy->cpuinfo.max_freq)
++		return NOTIFY_OK;
++
++	mutex_lock(&ring_lock);
++	for (i = 0; i < ARRAY_SIZE(rings); i++)
++		if (cpumask_test_cpu(rings[i].cpu, freqs->policy->related_cpus))
++			cpu_ring_shorten(&rings[i]);
++	mutex_unlock(&ring_lock);
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block cpu_ring_nb = {
++	.notifier_call = cpu_ring_notify,
++};
++
++static int __init cpu_ring_init(void)
++{
++	unsigned int i;
++	int ret;
++
++	if (!of_machine_is_compatible("rockchip,rk3588"))
++		return -ENODEV;
++	if (stages > 1)
++		return -EINVAL;
++	if (!stages) {
++		pr_info("not enabled\n");
++		return 0;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(rings); i++) {
++		rings[i].map = syscon_regmap_lookup_by_compatible(rings[i].grf);
++		if (IS_ERR(rings[i].map))
++			return PTR_ERR(rings[i].map);
++	}
++
++	ret = cpufreq_register_notifier(&cpu_ring_nb, CPUFREQ_TRANSITION_NOTIFIER);
++	if (ret)
++		return ret;
++
++	/* A fixed rate sends no notification, so handle the current one. */
++	mutex_lock(&ring_lock);
++	for (i = 0; i < ARRAY_SIZE(rings); i++) {
++		struct cpufreq_policy *policy __free(put_cpufreq_policy) =
++			cpufreq_cpu_get(rings[i].cpu);
++
++		if (policy && policy->cur == policy->cpuinfo.max_freq)
++			cpu_ring_shorten(&rings[i]);
++	}
++	mutex_unlock(&ring_lock);
++
++	return 0;
++}
++module_init(cpu_ring_init);
++
++static void __exit cpu_ring_exit(void)
++{
++	unsigned int i, length;
++
++	if (!stages)
++		return;
++
++	cpufreq_unregister_notifier(&cpu_ring_nb, CPUFREQ_TRANSITION_NOTIFIER);
++	for (i = 0; i < ARRAY_SIZE(rings); i++)
++		if (rings[i].length &&
++		    !regmap_read(rings[i].map, PVTPLL_CON0_H, &length) &&
++		    (length & PVTPLL_LENGTH) + stages == rings[i].length)
++			cpu_ring_write(&rings[i], rings[i].length);
++}
++module_exit(cpu_ring_exit);
++
++MODULE_DESCRIPTION("Shorter CPU ring oscillators for slower RK3588 chips");
++MODULE_LICENSE("GPL");

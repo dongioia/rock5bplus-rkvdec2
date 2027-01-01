@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 18 Sep 2026 15:45:58 +0000
+Subject: [PATCH] accel/rocket: dump the NPU registers when a job times out
+
+A job that times out leaves no trace of why: the driver masks only DPU_0|DPU_1, so a
+DMA error raises no interrupt at all and the job expires in silence. Read the
+interrupt raw status, the task and operation registers and the CNA/CORE status
+pointers before the reset, and print them with the fields already decoded, so a
+timeout report can be read without the register map next to it.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+---
+ drivers/accel/rocket/rocket_job.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/drivers/accel/rocket/rocket_job.c b/drivers/accel/rocket/rocket_job.c
+index 0192b155eb591..54317f60f3873 100644
+--- a/drivers/accel/rocket/rocket_job.c
++++ b/drivers/accel/rocket/rocket_job.c
+@@ -494,6 +494,36 @@ static enum drm_gpu_sched_stat rocket_job_timedout(struct drm_sched_job *sched_j
+ 
+ 	dev_err(core->dev, "NPU job timed out");
+ 
++	/* The driver masks only DPU_0|DPU_1, so a DMA error raises no interrupt and the job expires in
++	 * silence. These registers say whether the block is hung, in error, or still running, and they are
++	 * read before the reset so the state is the one the job died in. */
++	{
++		u32 raw  = rocket_pc_readl(core, INTERRUPT_RAW_STATUS);
++		u32 sts  = rocket_pc_readl(core, INTERRUPT_STATUS);
++		u32 tcon = rocket_pc_readl(core, TASK_CON);
++		u32 tst  = rocket_pc_readl(core, TASK_STATUS);
++		u32 open = rocket_pc_readl(core, OPERATION_ENABLE);
++
++		dev_err(core->dev,
++			"NPU job timed out: raw=0x%08x [dma_rd=%u dma_wr=%u ppu=%u dpu=%u core=%u cna=%u] status=0x%08x op_en=0x%08x task_con=0x%08x (number=%u pp_en=%u) task_status=0x%08x\n",
++			raw,
++			!!(raw & PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR),
++			!!(raw & PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR),
++			!!(raw & (PC_INTERRUPT_RAW_STATUS_PPU_0 | PC_INTERRUPT_RAW_STATUS_PPU_1)),
++			!!(raw & (PC_INTERRUPT_RAW_STATUS_DPU_0 | PC_INTERRUPT_RAW_STATUS_DPU_1)),
++			!!(raw & (PC_INTERRUPT_RAW_STATUS_CORE_0 | PC_INTERRUPT_RAW_STATUS_CORE_1)),
++			!!(raw & (PC_INTERRUPT_RAW_STATUS_CNA_FEATURE_0 | PC_INTERRUPT_RAW_STATUS_CNA_WEIGHT_0 |
++				 PC_INTERRUPT_RAW_STATUS_CNA_CSC_0)),
++			sts, open, tcon,
++			(tcon & PC_TASK_CON_TASK_NUMBER__MASK) >> PC_TASK_CON_TASK_NUMBER__SHIFT,
++			!!(tcon & PC_TASK_CON_TASK_PP_EN__MASK),
++			tst & PC_TASK_STATUS_TASK_STATUS__MASK);
++		dev_err(core->dev, "NPU job timed out: CNA S_STATUS=0x%08x S_POINTER=0x%08x\n",
++			rocket_cna_readl(core, S_STATUS), rocket_cna_readl(core, S_POINTER));
++		dev_err(core->dev, "NPU job timed out: CORE S_STATUS=0x%08x S_POINTER=0x%08x\n",
++			rocket_core_readl(core, S_STATUS), rocket_core_readl(core, S_POINTER));
++	}
++
+ 	atomic_set(&core->reset.pending, 1);
+ 	rocket_reset(core, sched_job);
+ 

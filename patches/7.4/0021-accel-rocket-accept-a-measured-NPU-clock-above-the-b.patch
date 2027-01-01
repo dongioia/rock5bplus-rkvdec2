@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+Date: Fri, 25 Dec 2026 14:31:10 +0000
+Subject: [PATCH] accel/rocket: accept a measured NPU clock above the boot rate
+
+rocket_verify_rate(), from "accel/rocket: verify the SCMI clock before
+releasing PM refs", wants the clock to read back exactly as requested.
+That holds with older TF-A, which repeats the requested rate. TF-A v2.15
+and later measure the PVTPLL instead (TF-A commit d2d6928641ba), and the
+result depends on the voltage and the chip. Every OPP above 200 MHz then
+fails: the clock and the voltage go up, the check returns -EIO and the
+next poll parks the NPU at 200 MHz again.
+
+Keep the exact check for the boot rate, which decides whether the cores
+may be powered down. Above it, accept any rate the firmware reports.
+
+Signed-off-by: Francesco Saverio Pavone <pavone.lawyer@gmail.com>
+(cherry picked from commit 7e610239bdcd5e15b72962e4080db2342c72d0ba)
+---
+ drivers/accel/rocket/rocket_devfreq.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/accel/rocket/rocket_devfreq.c b/drivers/accel/rocket/rocket_devfreq.c
+index 01b6b33f6ef18..f3206a113fa2c 100644
+--- a/drivers/accel/rocket/rocket_devfreq.c
++++ b/drivers/accel/rocket/rocket_devfreq.c
+@@ -86,12 +86,19 @@ static void rocket_devfreq_release_all(struct rocket_device *rdev)
+ 		pm_runtime_put_autosuspend(rdev->cores[i].dev);
+ }
+ 
+-/* The RK3588 compute clock provider is SCMI with CLK_GET_RATE_NOCACHE. */
++/*
++ * The RK3588 compute clock provider is SCMI with CLK_GET_RATE_NOCACHE, so
++ * this asks the firmware. Older TF-A repeats the requested rate. TF-A v2.15
++ * and later measure the PVTPLL above 200 MHz, and that value depends on the
++ * voltage and the chip, so it seldom equals the OPP. Only the boot rate must
++ * match exactly: the cores may be powered down at no other rate.
++ */
+ static int rocket_verify_rate(struct device *dev, struct clk *clk, unsigned long target)
+ {
++	struct rocket_device *rdev = dev_get_drvdata(dev);
+ 	unsigned long rate = clk_get_rate(clk);
+ 
+-	if (!rate || rate != target) {
++	if (!rate || (target <= rdev->npu_boot_rate && rate != target)) {
+ 		dev_err_ratelimited(dev, "NPU clock unverified: requested %lu Hz, read %lu Hz\n",
+ 				    target, rate);
+ 		return -EIO;

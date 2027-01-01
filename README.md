@@ -2,7 +2,7 @@
 
 Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hardware video decode, HDMI up to 4K at 120 Hz, HDMI audio, a 1 GHz GPU, and an RK3588-aware Chromium build.
 
-> **Status (26 December 2026)**: Linux **7.4** on the Rock 5B+, built on [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4), which carries Collabora's `rockchip-v7.4` work, plus the commits listed [below](#kernel-composition-linux-74). GPU and NPU run at 1000 MHz. The Cortex-A76 cores reach 2.26 GHz instead of 2.17 at the same voltage. The NPU now runs a 4-billion-parameter language model with open drivers only: see [rk3588-npu](https://github.com/dongioia/rk3588-npu). The 7.2 and 7.1 notes stay below where they still apply.
+> **Status (1 January 2027)**: Linux **7.4** on the Rock 5B+, built on [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4), which carries Collabora's `rockchip-v7.4` work, plus the commits listed [below](#kernel-composition-linux-74). GPU and NPU run at 1000 MHz. The Cortex-A76 cores reach 2.26 GHz instead of 2.17 at the same voltage. The NPU now runs a 4-billion-parameter language model with open drivers only: see [rk3588-npu](https://github.com/dongioia/rk3588-npu). The 7.2 and 7.1 notes stay below where they still apply.
 
 ## What works
 
@@ -19,18 +19,27 @@ Patches, configs and tools for the **Radxa Rock 5B+** on mainline Linux: 4K hard
 
 ## Kernel composition (Linux 7.4)
 
-The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, and H.264/HEVC/VP9/AV1 decoding. My [config](configs/rock5b-7.4.config) also sets `CONFIG_VSI_IOMMU=y`, the IOMMU of the AV1 decoder, which the configuration of Beryllium's `linux 7.4.0-8` package leaves off. On top of the branch, at commit `5ae0d0bed72a`, I carry 66 commits, in [`patches/7.4`](patches/7.4). Sixteen of them have been in Beryllium's branch since 25 December, through [#14](https://github.com/beryllium-org/linux-beryllium/pull/14) and [#15](https://github.com/beryllium-org/linux-beryllium/pull/15):
+The base is [Beryllium's `7.4` branch](https://github.com/beryllium-org/linux-beryllium/tree/7.4): Linux 7.4 with Collabora's `rockchip-v7.4` branch squashed in and Bill Sideris's configuration. It already has the 1 GHz GPU clock, HDMI 2.0 scrambling and HDMI 2.1 FRL, and H.264/HEVC/VP9/AV1 decoding. It also has my HDMI fixes for [4K at 120 Hz](#4k-at-120-hz), 10-bit VP9, and the AV1, Hantro and IOMMU fixes I used to carry here ([#14](https://github.com/beryllium-org/linux-beryllium/pull/14), [#15](https://github.com/beryllium-org/linux-beryllium/pull/15), [#16](https://github.com/beryllium-org/linux-beryllium/pull/16)).
+
+On top of the branch, at commit `64565f88f070`, I carry 21 commits, in [`patches/7.4`](patches/7.4):
 
 | Group | Origin | Purpose |
 |---|---|---|
-| NPU | Igor Paunovic, gregordinary, mine | 1 GHz with frequency scaling and thermal limits, several jobs per submission, recovery after a timeout. Same patches as [rk3588-npu](https://github.com/dongioia/rk3588-npu/tree/main/kernel) |
-| VP9 | [@sky-rk3588](https://github.com/sky-rk3588), mine | Correct strides for portrait video, Profile 2 (10-bit), rejection of the 12-bit streams and frame sizes that made the hardware write out of bounds |
-| Video decoder removal | Jonas Karlman, mine | No use after free when the driver is unbound while a file is open |
-| RGA3 | Sven Püschel, mine | Two cores behind one device, plus fixes on the error and unbind paths |
-| AV1 and Hantro | Arun Iyengar, Benjamin Gaignard, Sascha Hauer, Sergei Khomenkov | Checks on malformed AV1 streams, clean failure paths, no crash when an idle block is unbound. Merged upstream after 7.4, except one patch of Arun's that is still on the mailing list |
-| HDMI | mine | [4K at 120 Hz](#4k-at-120-hz) |
+| NPU | Igor Paunovic, gregordinary, mine | 1 GHz with frequency scaling and thermal limits, several jobs per submission, recovery after a timeout. The same work as in [rk3588-npu](https://github.com/dongioia/rk3588-npu/tree/main/kernel), adapted to the Rocket fixes that Bill Sideris has added to the branch |
+| VP9 | mine | Two more checks on the frame size |
 | CPU clocks | mine | The `cpu-ring` module |
-| Small fixes | Lucas Tanure, Lukas Splavec, Alex Kazinsky, mine | IOMMU, decoder SRAM mapping, stray interrupts, SD card log noise |
+
+My [config](configs/rock5b-7.4.config) is the one of Beryllium's `linux 7.4.0-8` package with these changes:
+
+| Option | Why |
+|---|---|
+| `CONFIG_ROCKCHIP_DW_DP` off | With it on, neither HDMI port comes up on this board. The DisplayPort driver waits for a USB-C controller that the board's devicetree marks as failed, and the whole display driver waits with it. I [reported it](https://github.com/beryllium-org/linux-beryllium/issues/13#issuecomment-8278786581) |
+| `CONFIG_VSI_IOMMU=y` | IOMMU of the AV1 decoder. Without it a 4K stream takes 177 MiB of CMA memory |
+| `CONFIG_RTC_SYSTOHC=y` | The kernel writes the network time to the clock chip |
+| `CONFIG_ROCKCHIP_CPU_RING=m` | The `cpu-ring` module |
+| `CONFIG_DEBUG_INFO_BTF=y` | Type information for BPF tools |
+
+Until 31 December I carried 66 commits. The ones now missing are in Beryllium's branch, except a few that playback does not use: mainly the second RGA3 core and the fixes for unbinding the RKVDEC decoder while a program has it open. They are still in the [history of this repository](https://github.com/dongioia/rock5bplus-rkvdec2/tree/9c1934af/patches/7.4).
 
 ## Build the kernel
 
@@ -39,7 +48,7 @@ These are the commands for the 7.4 kernel. Run them on Linux, on arm64 or with a
 ```bash
 git clone https://github.com/dongioia/rock5bplus-rkvdec2.git
 mkdir linux-rock5b && cd linux-rock5b && git init -q
-git fetch --depth 1 https://github.com/beryllium-org/linux-beryllium.git 5ae0d0bed72a1b08bc1a53dbbf4daf6693fa0683
+git fetch --depth 1 https://github.com/beryllium-org/linux-beryllium.git 64565f88f0706820337c2e73f4c424c89935a0af
 git checkout -b rock5b-7.4 FETCH_HEAD
 git am ../rock5bplus-rkvdec2/patches/7.4/*.patch
 cp ../rock5bplus-rkvdec2/configs/rock5b-7.4.config .config
@@ -206,7 +215,7 @@ ConditionPathExists=!/etc/pacman.d/gnupg/trustdb.gpg
 
 Start-up went from 36.6 to 9.8 seconds, as `systemd-analyze` counts it.
 
-The clock chip needed help too. This kernel is built without `CONFIG_RTC_SYSTOHC`, so nothing ever wrote the time to it: the board came up in January and jumped to the right date when the network time arrived, which spoils any measurement running at that moment. [`configs/rock5b-rtc.service`](configs/rock5b-rtc.service) writes it at shutdown. I have not checked whether the chip keeps the time without power.
+The clock chip needed help too. My earlier 7.4 kernel was built without `CONFIG_RTC_SYSTOHC`, so nothing ever wrote the time to it: the board came up in January and jumped to the right date when the network time arrived, which spoils any measurement running at that moment. The current config turns the option on. I set the chip two minutes ahead, and the kernel had corrected it within twelve minutes of booting. For a kernel without the option, [`configs/rock5b-rtc.service`](configs/rock5b-rtc.service) writes the time at shutdown. I have not checked whether the chip keeps the time without power.
 
 ## Reboot
 
@@ -474,6 +483,12 @@ For small vision models use [Mesa Teflon](https://docs.mesa3d.org/teflon.html), 
 
 ## Changelog
 
+### 2027-01-01: on Beryllium's current branch
+
+- 21 commits instead of 66, on commit `64565f88f070`. The [config](configs/rock5b-7.4.config) now starts from Beryllium's package.
+- Checked on the board against my previous kernel, with the same results: HDMI modes up to 4096x2160@120, reconnects, opening HDMI audio, every decoder, and GPU, CPU and NPU speed. The language model on the NPU gives the same text on nine prompts.
+- The kernel now keeps the clock chip on time.
+
 ### 2026-12-26: Linux 7.4 is the default on my board
 
 - New kernel parameters and a [performance profile](#performance-profile), with the measurements behind them.
@@ -487,7 +502,7 @@ For small vision models use [Mesa Teflon](https://docs.mesa3d.org/teflon.html), 
 - CPU: the optional `cpu-ring` module takes the A76 cores from 2.17 to 2.26 GHz.
 - Video: H.264, HEVC, VP8, AV1 and MPEG-2 give the same output as on my previous kernel. VP9 matches libvpx bit for bit on five clips: 8 and 10 bit, landscape and portrait.
 - Video: unbinding an idle decoder no longer crashes the kernel. Unbinding a Hantro block while a program has it open still does.
-- Known problem: the Wi-Fi card fails to join 5 GHz networks with the rtw8852b firmware 0.29.29.19, on every kernel I tried. It is not a 7.4 regression.
+- The Wi-Fi card could not join my 5 GHz network, on every kernel I tried. I first blamed the rtw8852b firmware. It was my router: a full restart on 30 December fixed it.
 
 ### 2026-07-27 — Rebased on 7.2, GPU at 1 GHz, HDMI RX audio, crypto engine, RGA3
 
