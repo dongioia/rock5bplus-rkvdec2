@@ -12,4 +12,28 @@ Cristian Ciocaltea posted the [first upstream version of the 4K120 support](http
 
 ## Still open
 
-Since 30 December, when I updated Mesa from 26.1.3 to 26.3.3 and wlroots from 0.20.2 to 0.20.3, `POST_BUF_EMPTY` errors are back at 4K120 while the desktop redraws quickly. The link stays locked. With a still desktop there are none, and there are none at 4K60 or at 2560x1440@120. The kernel had not changed, so I suspect the update. My current kernel does the same, and so does Beryllium's 7.4.0-8 package once its DisplayPort driver is kept off the device (with it, there is no HDMI at all). I haven't tested that yet.
+At 4K120 the kernel still logs `POST_BUF_EMPTY` errors while the desktop redraws. Each one means the display controller ran out of picture data. The link stays locked. With a still desktop there are none, and I found none at 4K60 or at 2560x1440@120.
+
+The trigger is the compressed framebuffer. sway draws into an AFBC buffer (16x16 blocks, YTR, sparse, modifier `0x800000000000051`). At 4K120 the display controller can't always read it in time while something else is also using the memory. I ran the same scenes with a compressed and with a linear buffer on 1 January 2027, same kernel, same TV, display bus clock at 750 MHz. Errors per second:
+
+| Scene at 3840x2160@120 | Compressed | Linear |
+|---|---|---|
+| Window redrawing over the wallpaper | 10,718 | 0 |
+| Still picture of random noise | 0 | 0 |
+| Same picture, four CPU threads copying memory | 109,852 | 0 |
+
+An earlier round in the order compressed, linear, compressed gave the same result in all three scenes. A small program that drives the display without any compositor shows it too, so sway is not the cause.
+
+Total bandwidth is not the explanation: in that earlier round, with the window redrawing, memory reads were 1.8 GB/s with the compressed buffer and 4.7 GB/s with the linear one. In the test without a compositor, raising the display's priority on the memory bus cut the errors by less than a third. I don't know which part of the display controller is the limit. I searched the kernel lists, Collabora's trees, Rockchip's sources and several forums and found nobody describing this case. The fixes posted there are for the 500 MHz clock, which is already solved here, and for two large layers on one memory port.
+
+I first blamed the Mesa and wlroots updates of 30 December. Going by their sources, old and new versions choose the same buffer format, so that was probably wrong. I can't explain why my test of 25 December showed no errors.
+
+The workaround is a linear buffer. Start sway with this variable set:
+
+```bash
+WLR_DRM_NO_MODIFIERS=1 sway
+```
+
+The display then reads about 4 GB/s from memory all the time at 4K120, whatever is on the screen. I don't use it at 1440p, where there is nothing to fix.
+
+To count the errors, read the `vop` line in `/proc/interrupts` and subtract the refresh rate. The kernel log prints only a few of them and drops the rest.

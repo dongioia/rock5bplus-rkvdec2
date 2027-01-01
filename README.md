@@ -18,7 +18,7 @@ Patches, configs and notes that turn a ROCK 5B+ (RK3588) into a living-room comp
 
 Known problems:
 
-- At 4K 120 Hz the kernel logs `POST_BUF_EMPTY` errors while the desktop redraws quickly. The link stays locked, and there are no errors at 4K 60 Hz or at 1440p 120 Hz. [Details](docs/hdmi-4k120.md#still-open).
+- At 4K 120 Hz the kernel logs `POST_BUF_EMPTY` errors while the desktop redraws: the display controller can't always read the compressed framebuffer in time. A linear framebuffer avoids them. [Details and workaround](docs/hdmi-4k120.md#still-open).
 - 10-bit video in stock Chromium 159: HEVC plays in hardware, VP9 falls back to software, AV1 does not start. [Details](docs/browser-video.md#what-works-in-chromium).
 - Unbinding a video decoder while a program has it open can crash the kernel.
 
